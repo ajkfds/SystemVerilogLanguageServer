@@ -240,8 +240,48 @@ internal sealed class InMemoryProject : ISystemVerilogProject,
     /// them as separate documents.
     /// </para>
     /// </summary>
+    /// <summary>
+    /// The include-instance factory, over this project's own tree.
+    ///
+    /// <para>
+    /// This host used to return null ("no item tree"), which made every
+    /// <c>include</c> unresolved. The tree is <see cref="SystemVerilogCore.Data"/>'s
+    /// now, so the host can make the wrapper itself - the same shape the editor
+    /// uses, without the editor type.
+    /// </para>
+    /// </summary>
     SystemVerilogCore.Documents.IVerilogIncludeFileFactory?
-        SystemVerilogCore.Projects.IVerilogProject.IncludeFileFactory => null;
+        SystemVerilogCore.Projects.IVerilogProject.IncludeFileFactory =>
+            includeFileFactory ??= new SystemVerilogCore.Data.VerilogIncludeFileFactory(
+                ItemTree, ResolveIncludeSourceFile);
+
+    private SystemVerilogCore.Data.VerilogIncludeFileFactory? includeFileFactory;
+
+    /// <summary>
+    /// The source file an <c>include</c> target resolves to, or null when it is
+    /// not loaded.
+    /// </summary>
+    /// <remarks>
+    /// Only this host knows where its buffers live (its <see cref="InMemoryFile"/>
+    /// table), so the factory asks instead of guessing from the tree.
+    /// </remarks>
+    private SystemVerilogCore.Documents.IVerilogSourceFile? ResolveIncludeSourceFile(
+        string relativePath)
+    {
+        string normalized = relativePath.Replace('\\', '/').TrimStart('/');
+        foreach (InMemoryFile file in _files.Values)
+        {
+            string? candidate = GetProjectRelativePath(file.AbsolutePath);
+            if (candidate == null) continue;
+            if (string.Equals(
+                    candidate.Replace('\\', '/').TrimStart('/'), normalized,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return file;
+            }
+        }
+        return null;
+    }
 
     /// <summary>
     /// The root of this project's item tree.
@@ -294,6 +334,20 @@ internal sealed class InMemoryProject : ISystemVerilogProject,
     /// </summary>
     private readonly Dictionary<string, CodeEditor2.Data.TextFile> _pluginItems =
         new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The host's own item tree, from <see cref="SystemVerilogCore.Data"/>.
+    ///
+    /// <para>
+    /// This is the tree the hierarchy walks. The editor's <c>Data.Item</c> tree
+    /// used to be the only one, so a host without the editor had to keep the
+    /// editor's items anyway (to resolve <c>include</c>s and to run the editor's
+    /// Updater). Moving the tree into the UI-free assembly removes that: one node
+    /// type serves the parser, the hierarchy and the include wrappers.
+    /// </para>
+    /// </summary>
+    internal SystemVerilogCore.Data.VerilogItemProject ItemTree { get; } =
+        new() { Name = "root" };
 
     /// <summary>Guards <see cref="_pluginItems"/> and the plugin item tree.</summary>
     private readonly object _pluginItemLock = new();

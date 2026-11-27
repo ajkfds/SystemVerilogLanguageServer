@@ -2202,10 +2202,18 @@ internal sealed class InMemoryFile : ISystemVerilogFile,
     /// </summary>
     internal void PrepareItemTree()
     {
-        // Nothing to prepare any more: the simulation setup reads the instance
-        // tree through IVerilogInstanceItemSource, which this host answers from
-        // the UI-free builder. Kept as a no-op so the request path stays simple.
         EnsureBuilt();
+
+        // The host's item tree IS the hierarchy (there is no second tree): the
+        // editor's Updater applies VerilogTreeBuilder's children to
+        // Data.Item.Items, which is what the listing, the click path and the
+        // simulation setup all walk. Running it here keeps that one tree
+        // populated for a request that did not come through an expand.
+        pluginVerilog.Data.VerilogFile? pluginFile = GetPluginVerilogFile();
+        if (pluginFile == null) return;
+        pluginVerilog.Data.VerilogCommon.Updater
+            .UpdateAsync(pluginFile, _hierarchyUpdateSemaphore)
+            .GetAwaiter().GetResult();
     }
 
     /// <summary>

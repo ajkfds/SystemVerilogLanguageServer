@@ -805,7 +805,12 @@ internal sealed class InMemoryProject : ISystemVerilogProject,
     }
 }
 
-internal sealed class InMemoryFile : ISystemVerilogFile,
+// The item-tree node itself: the host's tree is SystemVerilogCore.Data's
+// (VerilogItem), so a file IS a node instead of being wrapped by one. That is
+// what removes the second tree (InMemoryTreeNode) - the hierarchy and the item
+// tree are the same structure.
+internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
+    ISystemVerilogFile,
     SystemVerilogCore.Projects.IVerilogItem,
     // The parser-facing identity view: a parse records which file a diagnostic
     // came from, and the buffer has to answer that.

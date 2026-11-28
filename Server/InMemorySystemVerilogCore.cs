@@ -2348,11 +2348,9 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // Data.Item.Items, which is what the listing, the click path and the
         // simulation setup all walk. Running it here keeps that one tree
         // populated for a request that did not come through an expand.
-        pluginVerilog.Data.VerilogFile? pluginFile = GetPluginVerilogFile();
-        if (pluginFile == null) return;
-        pluginVerilog.Data.VerilogCommon.Updater
-            .UpdateAsync(pluginFile, _hierarchyUpdateSemaphore)
-            .GetAwaiter().GetResult();
+        // Nothing to prepare: the host's tree is the UI-free one and the
+        // hierarchy is derived from the parse results (see GetHierarchyChildren),
+        // so no editor item tree has to be filled first.
     }
 
     /// <summary>

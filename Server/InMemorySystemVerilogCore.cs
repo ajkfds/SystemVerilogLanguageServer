@@ -303,7 +303,7 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// </summary>
     SystemVerilogCore.Projects.IVerilogItemTree
         SystemVerilogCore.Projects.IVerilogProject.Items =>
-            itemTree ??= new InMemoryItemTree(this);
+            this;
 
     private InMemoryItemTree? itemTree;
 
@@ -544,6 +544,12 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
 
         lock (_pluginItemLock)
         {
+            // Also register in the UI-free tree: the file IS a node of it
+            // (InMemoryFile derives from VerilogItem), so the hierarchy, the
+            // include factory and the parser's item-tree contract can all walk
+            // the same structure.
+            RegisterInItemTree(file, relativePath);
+
             CodeEditor2.Data.TextFile textFile = GetOrCreatePluginItem(relativePath, file.IsSystemVerilog);
             SetPluginItemText(textFile, file.CodeDocumentText);
             // The file's text changed: the per-instance parse results this file
@@ -556,6 +562,65 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
             (textFile as SystemVerilogCore.Documents.IVerilogSourceFileInstanceCache)
                 ?.ClearInstanceParsedDocuments();
         }
+    }
+
+    /// <summary>
+    /// Places <paramref name="file"/> in this project's UI-free item tree.
+    ///
+    /// <para>
+    /// The tree is the project itself (<see cref="SystemVerilogCore.Data.VerilogItemProject"/>)
+    /// and the file is a node of it, so this is what makes the hierarchy, the
+    /// include factory and the parser's <c>IVerilogItemTree</c> walk ONE
+    /// structure instead of three views of the same thing.
+    /// </para>
+    /// </summary>
+    private void RegisterInItemTree(InMemoryFile file, string relativePath)
+    {
+        SystemVerilogCore.Data.VerilogItem parent = EnsureFolder(relativePath);
+        string name = relativePath;
+        int slash = name.LastIndexOf('/');
+        if (slash >= 0) name = name.Substring(slash + 1);
+
+        file.Name = name;
+        file.RelativePath = relativePath;
+        file.Project = this;
+        parent.Items.AddOrUpdate(name, file);
+        RegisterRelativePath(file);
+    }
+
+    /// <summary>
+    /// The folder item for <paramref name="relativePath"/>'s directory,
+    /// creating the intermediate folders on first use.
+    /// </summary>
+    private SystemVerilogCore.Data.VerilogItem EnsureFolder(string relativePath)
+    {
+        int slash = relativePath.LastIndexOf('/');
+        if (slash < 0) return this;
+
+        SystemVerilogCore.Data.VerilogItem current = this;
+        string accumulated = string.Empty;
+        foreach (string part in relativePath.Substring(0, slash).Split('/'))
+        {
+            if (part.Length == 0) continue;
+            accumulated = accumulated.Length == 0 ? part : accumulated + "/" + part;
+
+            if (current.Items.TryGetValue(part, out SystemVerilogCore.Data.VerilogItem? found)
+                && found != null)
+            {
+                current = found;
+                continue;
+            }
+
+            SystemVerilogCore.Data.VerilogItem folder = new()
+            {
+                Name = part,
+                RelativePath = accumulated,
+                Project = this,
+            };
+            current.Items.AddOrUpdate(part, folder);
+            current = folder;
+        }
+        return current;
     }
 
     /// <summary>

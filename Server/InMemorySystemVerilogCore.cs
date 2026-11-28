@@ -2796,22 +2796,15 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
 
         // Parse through the UI-free engine, handing it THIS host's document.
         //
-        // The file argument must stay the plugin file, and the reason is now
-        // exactly ONE thing: `ModuleInstantiation.ParseAsync` calls
-        // `CreateInstanceItem` (the parser's hook that asks the host for an
-        // instance item) and the editor's implementation wraps the declaring
-        // file in a `TextFile`. Registering this host object makes that wrap
-        // impossible, so the instance item is never created: the include inside
-        // a module body stops resolving, the simulation setup misses the
-        // instantiated module, and the parameter override is not applied during
-        // the parent's re-parse (6 tests).
-        //
-        // Everything ELSE is contract-based already (name-space registration,
-        // the parse-result / instance caches, the parameter-overridden lookup,
-        // the instance tree for listing AND click, and the simulation setup's
-        // instance items). Removing this last argument needs
-        // `CreateInstanceItem` to stop producing editor items - see
-        // memory/state.md, Stage H (21).
+        // The file argument is still the plugin file, and the remaining reason is
+        // narrow: `ModuleInstantiation.ParseAsync` records the instance it parsed
+        // under the file the CALLER parsed with, and the readers that resolve an
+        // instance by name look it up through the DECLARING file's item tree.
+        // Passing this host made three tests fail (an `include` inside a module
+        // body stopped resolving, the simulation setup missed the instantiated
+        // module, and the presentation metadata of an instance node lost its
+        // position). Those are the next step: the lookup has to move onto the
+        // contract before this argument can change.
         return SystemVerilogCore.Parsing.ParseEngine.ParseSystemVerilogAsync(
             text, verilogFile, null,
             _codeDocument as SystemVerilogCore.Documents.IVerilogTextDocument);

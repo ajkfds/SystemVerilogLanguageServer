@@ -480,12 +480,26 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// </summary>
     internal string? GetUriForRelativePath(string? relativePath)
     {
+        return GetFileForRelativePath(relativePath)?.Id;
+    }
+
+    /// <summary>
+    /// The loaded file at <paramref name="relativePath"/>, or null. This is the
+    /// inverse of <see cref="GetProjectRelativePath"/> and is what a tree node
+    /// uses to find the buffer it has to parse.
+    /// </summary>
+    internal InMemoryFile? GetFileForRelativePath(string? relativePath)
+    {
         if (string.IsNullOrEmpty(relativePath)) return null;
+        string normalized = relativePath.Replace('\\', '/').TrimStart('/');
         foreach (InMemoryFile file in _files.Values)
         {
-            if (string.Equals(GetProjectRelativePath(file.AbsolutePath), relativePath, StringComparison.Ordinal))
+            string? candidate = GetProjectRelativePath(file.AbsolutePath);
+            if (candidate == null) continue;
+            if (string.Equals(
+                    candidate.Replace('\\', '/').TrimStart('/'), normalized, StringComparison.Ordinal))
             {
-                return file.Id;
+                return file;
             }
         }
         return null;
@@ -1011,9 +1025,13 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             foreach (IVerilogTreeNode child in GetTreeNodeChildren(CreateTreeNode()))
             {
                 if (!string.Equals(child.Name, name, StringComparison.Ordinal)) continue;
-                if (child is InMemoryTreeNode node && node.ParsedResult == null)
+
+                // The instance's own parse is what this lookup has to answer
+                // with, and an instance is parsed on demand: ask the item to
+                // fill in its result before handing the node back.
+                if (child is SystemVerilogCore.Data.VerilogItem item)
                 {
-                    EnsureInstanceNodeParsed(node);
+                    item.ParseIfNeeded?.Invoke(item);
                 }
                 return child;
             }
@@ -1320,6 +1338,13 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     internal void SetText(string text)
     {
+        // A new generation, so anything cached against the PREVIOUS text (the
+        // per-instance parse results this file produced for its instances) can
+        // be recognised as stale. The document version cannot serve: replacing
+        // the document resets it to 0, which is why comparing versions looked
+        // like "no change" after an edit.
+        TextGeneration++;
+
         // Keep the owner: a parse drops a diagnostic when the buffer belongs to
         // no file, so replacing the document without it silently loses every
         // message for the edited text.
@@ -1435,14 +1460,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// tree is keyed by this relative path).
     /// </para>
     /// </summary>
-    internal InMemoryTreeNode CreateTreeNode() => new()
-    {
-        Kind = SystemVerilogCore.Tree.VerilogTreeNodeKind.File,
-        Name = System.IO.Path.GetFileName(AbsolutePath ?? Id) ?? Id,
-        RelativePath = ProjectOwner?.GetProjectRelativePath(AbsolutePath) ?? Id,
-        ParsedResult = _parsedDocument,
-        SourceFile = this,
-    };
+    internal SystemVerilogCore.Data.VerilogItem CreateTreeNode() => this;
 
     /// <summary>
     /// Children of the node addressed by <paramref name="nodePath"/> (an empty
@@ -1474,34 +1492,15 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         List<HierarchyNodeDescriptor> result = new();
         if (_parsedDocument?.Root == null) return result;
 
-        // The root node only needs this file's identity, which the in-memory
-        // file already answers (the plugin item would give the same values -
-        // RegisterPluginItem keys the tree by this relative path). Asking for
-        // the plugin item here would tie the listing to the editor assembly for
-        // two strings.
-        string rootName = System.IO.Path.GetFileName(AbsolutePath ?? Id) ?? Id;
-        string rootRelativePath = ProjectOwner?.GetProjectRelativePath(AbsolutePath) ?? Id;
-
-        // The tree's CONTENT comes from SystemVerilogCore's builder, which holds
-        // the rules (one building block per file vs several, include / package
-        // children first, instance arrays, node reuse by instance key). This host
-        // only supplies the nodes, so the editor's NavigatePanel and this view
-        // cannot drift apart.
+        // The root node IS this file's item in the project's tree: there is no
+        // second tree, so the listing walks the same structure the parser, the
+        // include factory and the click path use.
         //
         // The path is a chain of child NAMES, not indexes: an index would point
         // at a different node as soon as a sibling is added or removed between
         // two requests, which is exactly what the opaque expand token has to
         // survive.
-        InMemoryTreeNode root = new()
-        {
-            Kind = SystemVerilogCore.Tree.VerilogTreeNodeKind.File,
-            Name = rootName,
-            RelativePath = rootRelativePath,
-            ParsedResult = _parsedDocument,
-            SourceFile = this,
-        };
-
-        IVerilogTreeNode current = root;
+        IVerilogTreeNode current = this;
         List<string> parentSegments = new();
         foreach (string segment in instancePath)
         {
@@ -1553,80 +1552,55 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     private IReadOnlyList<IVerilogTreeNode> GetTreeNodeChildren(IVerilogTreeNode node)
     {
-        if (node is not InMemoryTreeNode treeNode) return Array.Empty<IVerilogTreeNode>();
+        // The node IS an item of the project's tree (SystemVerilogCore.Data),
+        // so its children are that item's Items - there is no second tree to
+        // keep in step. The updater applies the builder's rules to that one
+        // structure and returns what it registered.
+        if (node is not SystemVerilogCore.Data.VerilogItem item)
+        {
+            return Array.Empty<IVerilogTreeNode>();
+        }
 
-        // Children are cached on the node: the builder is deterministic for a
-        // given parse result, and re-running it per request would re-walk every
-        // instantiation.
-        if (treeNode.Children.Count > 0) return treeNode.Children;
+        InMemoryProject? project = ProjectOwner;
+        if (project == null) return Array.Empty<IVerilogTreeNode>();
 
         try
         {
             EnsureWorkspaceBuilt();
 
-            // An instance is parsed AS ITSELF (with its parameter overrides)
-            // before its children can be listed: a `generate if` branch depends on
-            // the override, so the file's plain parse cannot answer it.
-            if (treeNode.Kind is SystemVerilogCore.Tree.VerilogTreeNodeKind.ModuleInstance
-                or SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance)
+            lock (_hierarchyUpdateSemaphore)
             {
-                EnsureInstanceNodeParsed(treeNode);
-            }
+                // A file lists its own building blocks; an instance lists the
+                // instantiations of the block it was parsed as (which the item
+                // parses on demand through its hook).
+                string? buildingBlockName = item is SystemVerilogCore.Data.VerilogInstanceItem instance
+                    ? instance.InstancedBuildingBlockName
+                    : null;
 
-            IReadOnlyList<IVerilogTreeNode> children = VerilogTreeBuilder.BuildChildren(
-                treeNode,
-                new InMemoryTreeNodeFactory(ProjectOwner
-                    ?? throw new InvalidOperationException("no project")),
-                treeNode.BuildingBlockName);
-            treeNode.AddChildren(children);
+                return SystemVerilogCore.Data.VerilogTreeUpdater.Update(
+                    item,
+                    new SystemVerilogCore.Data.VerilogItemFactory(project, ParseInstanceItem),
+                    buildingBlockName);
+            }
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"rtl/hierarchy: tree build failed for {node.Name}: {ex.Message}");
         }
-        return treeNode.Children;
+        return item.Items.GetSnapShot();
     }
 
     /// <summary>
-    /// Parses the instance behind <paramref name="node"/> with its parameter
-    /// overrides applied, so its children match what the editor shows.
-    /// </summary>
-    private void EnsureInstanceNodeParsed(InMemoryTreeNode node)
-    {
-        if (node.ParsedResult != null) return;
-
-        // The node carries its file: an in-memory file's relative path is its id
-        // ("mem://top.sv"), which is not a project-relative path, so looking the
-        // file up by path would miss it and the node would expand to nothing.
-        InMemoryFile? source = node.SourceFile;
-        if (source == null) return;
-        source.EnsureBuiltForResolve();
-
-        SystemVerilogCore.Verilog.ParsedDocument? instanced = null;
-        try
-        {
-            instanced = ParseInstanceNode(source, node);
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"rtl/hierarchy: instance parse failed for {node.Name}: {ex.Message}");
-        }
-
-        node.SetParsedResult(instanced ?? source.ParsedDocument);
-    }
-
-    /// <summary>
-    /// Parses <paramref name="node"/>'s instantiation with its parameter
-    /// overrides applied.
+    /// Parses <paramref name="instantiation"/> as an instance of its source
+    /// block, with its parameter overrides applied.
     /// </summary>
     private static SystemVerilogCore.Verilog.ParsedDocument? ParseInstanceNode(
-        InMemoryFile source, InMemoryTreeNode node)
+        InMemoryFile source,
+        SystemVerilogCore.Verilog.Items.IBuildingBlockInstantiation instantiation)
     {
-        string? moduleName = node.ModuleInstantiation?.SourceName
-            ?? node.InterfaceInstantiation?.SourceName;
+        string? moduleName = instantiation.SourceName;
         Dictionary<string, SystemVerilogCore.Verilog.Expressions.Expression>? overrides =
-            node.ModuleInstantiation?.ParameterOverrides
-            ?? node.InterfaceInstantiation?.ParameterOverrides;
+            instantiation.ParameterOverrides;
         if (string.IsNullOrEmpty(moduleName) || overrides == null) return null;
 
         // Same reason as ParseSystemVerilog: the instance result is recorded on
@@ -1672,13 +1646,14 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // Click-to-jump position: the declaration of the instantiated block in the
         // file the node opens (the instantiation statement's position belongs to
         // the parent document, which is no longer the file being opened).
-        if (node is InMemoryTreeNode treeNode && treeNode.InstancedBuildingBlock?.NameReference != null)
+        if (node is SystemVerilogCore.Data.VerilogInstanceItem instance
+            && instance.InstancedBuildingBlock?.NameReference != null)
         {
             SystemVerilogCore.Documents.IVerilogTextDocument? instancedDocument =
-                (treeNode.InstancedBuildingBlock.File as CodeEditor2.Data.TextFile)?.CodeDocument;
+                (instance.InstancedBuildingBlock.File as CodeEditor2.Data.TextFile)?.CodeDocument;
             if (instancedDocument != null)
             {
-                int index = treeNode.InstancedBuildingBlock.NameReference.Index;
+                int index = instance.InstancedBuildingBlock.NameReference.Index;
                 descriptor.StartLine = GetLineOfIndex(instancedDocument, index);
                 descriptor.StartCharacter = GetCharacterOfIndex(instancedDocument, index);
             }
@@ -1702,12 +1677,12 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     private static bool HasTreeNodeChildren(IVerilogTreeNode node)
     {
-        if (node is not InMemoryTreeNode treeNode) return false;
+        SystemVerilogCore.Tree.VerilogTreeNodeKind kind = node.Kind;
 
-        if (treeNode.Kind == SystemVerilogCore.Tree.VerilogTreeNodeKind.File)
+        if (kind == SystemVerilogCore.Tree.VerilogTreeNodeKind.File)
         {
             SystemVerilogCore.Verilog.ParsedDocument? parsed =
-                treeNode.ParsedResult as SystemVerilogCore.Verilog.ParsedDocument;
+                node.ParsedResult as SystemVerilogCore.Verilog.ParsedDocument;
             if (parsed?.Root == null) return false;
             foreach (SystemVerilogCore.Verilog.BuildingBlocks.BuildingBlock block
                      in parsed.Root.BuildingBlocks.Values)
@@ -1717,7 +1692,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             return false;
         }
 
-        if (treeNode.Kind is SystemVerilogCore.Tree.VerilogTreeNodeKind.ImportedPackage
+        if (kind is SystemVerilogCore.Tree.VerilogTreeNodeKind.ImportedPackage
             or SystemVerilogCore.Tree.VerilogTreeNodeKind.Header)
         {
             return false;
@@ -1726,7 +1701,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // An instance is expandable when the block it instantiates declares a
         // further instantiation that resolves, which is exactly what the builder
         // will turn into children.
-        if (treeNode.InstancedBuildingBlock is { } instanced)
+        if (node is SystemVerilogCore.Data.VerilogInstanceItem { InstancedBuildingBlock: { } instanced })
         {
             return HasResolvableChildInstantiation(instanced);
         }
@@ -1745,11 +1720,8 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
 
     private static string ResolveTreeNodeIcon(IVerilogTreeNode node)
     {
-        if (node is InMemoryTreeNode treeNode
-            && treeNode.InstancedBuildingBlock is SystemVerilogCore.Verilog.BuildingBlocks.Interface)
-        {
-            return "interface";
-        }
+        // An interface instantiated through the module path still shows the
+        // interface icon: the node's kind is derived from the block it resolved.
         return node.Kind switch
         {
             SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance => "interface",
@@ -1882,6 +1854,112 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// across files keeps concurrent hierarchy requests from interleaving.
     /// </summary>
     private static readonly SemaphoreSlim _hierarchyUpdateSemaphore = new(1, 1);
+
+    /// <summary>
+    /// Fills in an instance item's parse result so its children can be listed.
+    ///
+    /// <para>
+    /// Installed on every instance node the factory creates
+    /// (<see cref="SystemVerilogCore.Data.VerilogItemFactory"/>), so the tree
+    /// walker can ask the NODE to become expandable instead of this host keeping
+    /// a second tree that knows how. The instance is parsed AS ITSELF (with the
+    /// parameter overrides written at the instantiation), because a
+    /// <c>generate if</c> branch depends on them.
+    /// </para>
+    ///
+    /// <para>
+    /// The node names the file to parse through its relative path, which is the
+    /// instantiated module's source - the file whose plain parse already exists,
+    /// and whose parameter-overridden variant this produces.
+    /// </para>
+    /// </summary>
+    private void ParseInstanceItem(SystemVerilogCore.Data.VerilogItem item)
+    {
+        if (item is not SystemVerilogCore.Data.VerilogInstanceItem instance) return;
+
+        // The block's own file parse is enough when the node only stands for a
+        // building block a multi-block file lists (it carries no instantiation).
+        if (instance.InstantiatingItem is not { } instantiating)
+        {
+            instance.ParsedResult = instance.InstancedBuildingBlock?.File?.VerilogParsedResult;
+            return;
+        }
+
+        InMemoryFile? source = ProjectOwner?.GetFileForRelativePath(instance.RelativePath);
+        if (source == null)
+        {
+            // Not a loaded file (an unresolved cross-project instance): fall
+            // back to the definition's plain parse so the node is not left
+            // unexpandable for a reason the tree cannot express.
+            instance.ParsedResult = instance.InstancedBuildingBlock?.File?.VerilogParsedResult;
+            return;
+        }
+
+        source.EnsureBuiltForResolve();
+
+        // Re-parse when the source changed after this instance was parsed.
+        //
+        // The instance cache is keyed by module name and parameter overrides,
+        // which do not change when the TEXT does, and the node keeps its own
+        // result - so without this an edit under a dependency would keep listing
+        // the old instantiations. The versions are the data: the instance's
+        // parse carries the source version it was parsed from, and the file's
+        // current parse carries the text's version.
+        if (IsInstanceParseCurrent(instance, source)) return;
+
+        SystemVerilogCore.Verilog.ParsedDocument? parsed = null;
+        try
+        {
+            parsed = ParseInstanceNode(source, instantiating);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(
+                $"rtl/hierarchy: instance parse failed for {item.Name}: {ex.Message}");
+        }
+
+        instance.ParsedResult = parsed ?? source.ParsedDocument;
+        instanceParseGeneration.AddOrUpdate(
+            instance, new InstanceParseStamp { Generation = source.TextGeneration });
+    }
+
+    /// <summary>
+    /// Whether <paramref name="instance"/>'s cached parse still describes
+    /// <paramref name="source"/>.
+    ///
+    /// <para>
+    /// The instance cache is keyed by module name and parameter overrides,
+    /// neither of which changes when the TEXT does, and the node keeps its own
+    /// result - so an edit under a dependency would otherwise keep listing the
+    /// previous instantiations under every parent. The document version cannot
+    /// answer this (a reloaded buffer starts at 0 again, see the note in
+    /// <see cref="SetText"/>), so this host stamps the source's own generation
+    /// when it parses the instance and compares it here.
+    /// </para>
+    /// </summary>
+    private bool IsInstanceParseCurrent(
+        SystemVerilogCore.Data.VerilogInstanceItem instance, InMemoryFile source)
+    {
+        if (instance.ParsedResult == null) return false;
+        return instanceParseGeneration.TryGetValue(instance, out InstanceParseStamp? stamp)
+            && stamp.Generation == source.TextGeneration;
+    }
+
+    /// <summary>
+    /// The source generation each instance node was parsed from. Held weakly so
+    /// a node dropped by a tree update does not stay alive here.
+    /// </summary>
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+        SystemVerilogCore.Data.VerilogInstanceItem, InstanceParseStamp> instanceParseGeneration = new();
+
+    /// <summary>
+    /// The generation an instance node was parsed from. A class because a
+    /// weak table's value cannot be an int.
+    /// </summary>
+    private sealed class InstanceParseStamp
+    {
+        public int Generation;
+    }
 
     /// <summary>
     /// The plugin-side <see cref="pluginVerilog.Data.VerilogFile"/> for this
@@ -2631,6 +2709,14 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private SystemVerilogCore.Verilog.ParsedDocument? _parsedDocument;
 
     /// <summary>
+    /// Bumped every time the text is replaced. Instance nodes cache a parse
+    /// result per source file, and that cache must be invalidated when the text
+    /// changes; this counter is what makes the change observable (the document
+    /// version resets to 0 when the buffer is replaced).
+    /// </summary>
+    internal int TextGeneration { get; private set; }
+
+    /// <summary>
     /// The real parser's result for this file (null until it has been parsed).
     /// Exposed so the LSP handlers can walk the parse tree (e.g. the
     /// auto-connect form needs the instantiation's source range).
@@ -2642,6 +2728,24 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             EnsureBuilt();
             return _parsedDocument;
         }
+    }
+
+    /// <summary>
+    /// The tree node's parse result: the same object as
+    /// <see cref="ParsedDocument"/>, so the item tree and the buffer cannot
+    /// disagree about what was parsed.
+    ///
+    /// <para>
+    /// Overriding (rather than letting the base keep a copy) is what lets this
+    /// host hold ONE parse result per file: the hierarchy walks the item tree,
+    /// the LSP handlers walk <see cref="ParsedDocument"/>, and both see the same
+    /// instance.
+    /// </para>
+    /// </summary>
+    public override SystemVerilogCore.Parsing.IParsedDocument? ParsedResult
+    {
+        get => ParsedDocument;
+        set => _parsedDocument = value as SystemVerilogCore.Verilog.ParsedDocument;
     }
 
     /// <summary>
@@ -2779,9 +2883,8 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
 
         // The target must be an instance (module / interface): only those carry
         // parameter overrides and a target building-block name.
-        if (current is InMemoryTreeNode target
-            && target.InstantiatingItem is { } instantiating
-            && target.Kind is SystemVerilogCore.Tree.VerilogTreeNodeKind.ModuleInstance
+        if (current is SystemVerilogCore.Data.VerilogInstanceItem { InstantiatingItem: { } instantiating }
+            && current.Kind is SystemVerilogCore.Tree.VerilogTreeNodeKind.ModuleInstance
                 or SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance)
         {
             return ParseAndApplyInstance(

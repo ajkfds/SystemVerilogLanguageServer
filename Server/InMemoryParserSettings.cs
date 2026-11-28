@@ -111,21 +111,6 @@ internal sealed class InMemoryParserSettings : IVerilogParserSettings, IVerilogP
     public BuildingBlock? GetInstancedBuildingBlock(IBuildingBlockInstantiation instantiation) =>
         inner.GetInstancedBuildingBlock(instantiation);
 
-    // ---- instance item creation --------------------------------------
-
-    /// <summary>
-    /// Null: this host has no item tree to record the instance in.
-    ///
-    /// <para>
-    /// The contract allows this, and the parser then drives the instance parse
-    /// itself (<c>ParseEngine.ParseInstanceAsync</c> records the result under the
-    /// parameter-qualified key, which is what the readers look up). The editor
-    /// keeps its implementation so its NavigatePanel shows the node.
-    /// </para>
-    /// </summary>
-    public IVerilogInstanceSource? CreateInstanceItem(IBuildingBlockInstantiation instantiation) =>
-        null;
-
     // ---- completion candidates that expand on insert ------------------
 
     public IVerilogAutocompleteItem? CreateModuleInstanceCandidate(string moduleName) =>

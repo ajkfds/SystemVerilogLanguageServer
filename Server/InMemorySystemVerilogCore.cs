@@ -142,7 +142,22 @@ internal sealed class ParserProjectStub : CodeEditor2.Data.Project
     public ParserProjectStub() : base("lsp", System.IO.Path.GetTempPath(), "") { }
 }
 
-internal sealed class InMemoryProject : ISystemVerilogProject,
+/// <summary>
+/// The language server's project: a <see cref="SystemVerilogCore.Data.VerilogItemProject"/>
+/// plus the file table this host parses from.
+///
+/// <para>
+/// <b>One tree, not two.</b> The project used to implement
+/// <c>IVerilogProject</c> itself while the item tree lived in the editor
+/// (<c>CodeEditor2.Data.TextFile</c>), so the hierarchy, the include wrappers and
+/// the parser's name spaces each had their own idea of "the tree". Deriving from
+/// the UI-free project makes the tree the project's own: the hierarchy walks it,
+/// the parser resolves includes through it, and the include wrappers are nodes in
+/// it.
+/// </para>
+/// </summary>
+internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProject,
+    ISystemVerilogProject,
     SystemVerilogCore.Projects.IVerilogProject
 {
     private readonly ConcurrentDictionary<string, InMemoryFile> _files = new();

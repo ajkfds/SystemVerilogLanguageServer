@@ -434,6 +434,22 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
 
     public InMemoryFile AddOrUpdateFile(string id, string? absolutePath, string text, bool isSystemVerilog)
     {
+        return AddOrUpdateFile(id, absolutePath, text, isSystemVerilog, 0);
+    }
+
+    /// <summary>
+    /// Registers or updates a file, stamped with <paramref name="version"/> (the
+    /// client's document version, or 0 when the caller has none).
+    ///
+    /// <para>
+    /// The version matters because cached parse results are validated against it:
+    /// an instance's parameter-overridden parse stays valid only while the source
+    /// text it came from is unchanged, and the version is how that is observed.
+    /// </para>
+    /// </summary>
+    public InMemoryFile AddOrUpdateFile(
+        string id, string? absolutePath, string text, bool isSystemVerilog, ulong version)
+    {
         // Reuse the existing entry when the file is already known: it carries
         // per-document state that a fresh instance would lose - most notably
         // SelectedInstance (the instance the document was clicked open AS), so
@@ -441,7 +457,7 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         // parameter overrides after the first keystroke.
         if (_files.TryGetValue(id, out InMemoryFile? existing))
         {
-            existing.SetText(text);
+            existing.SetText(text, version);
             // Keep the plugin item in sync exactly like the create path does:
             // it carries the text the editor's Updater reads and drops the
             // per-instance parse cache so an expand re-parses the new text.
@@ -449,7 +465,7 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
             return existing;
         }
 
-        InMemoryFile file = new(id, absolutePath, isSystemVerilog, text);
+        InMemoryFile file = new(id, absolutePath, isSystemVerilog, text, version);
         file.ProjectOwner = this;
         _files[id] = file;
         // keep the plugin item tree in sync: `include resolution goes through
@@ -1269,11 +1285,21 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private bool _built;
 
     public InMemoryFile(string id, string? absolutePath, bool isSystemVerilog, string text)
+        : this(id, absolutePath, isSystemVerilog, text, 0)
+    {
+    }
+
+    /// <param name="version">
+    /// The client's document version, or 0 to start a fresh buffer's default.
+    /// Cached parse results are validated against it.
+    /// </param>
+    public InMemoryFile(
+        string id, string? absolutePath, bool isSystemVerilog, string text, ulong version)
     {
         Id = id;
         AbsolutePath = absolutePath;
         IsSystemVerilog = isSystemVerilog;
-        _codeDocument = new InMemoryCodeDocument(text) { Owner = this };
+        _codeDocument = new InMemoryCodeDocument(text, version) { Owner = this };
     }
 
     /// <summary>
@@ -1338,17 +1364,25 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     internal void SetText(string text)
     {
-        // A new generation, so anything cached against the PREVIOUS text (the
-        // per-instance parse results this file produced for its instances) can
-        // be recognised as stale. The document version cannot serve: replacing
-        // the document resets it to 0, which is why comparing versions looked
-        // like "no change" after an edit.
-        TextGeneration++;
+        // Keep the version the previous buffer reported: a new document starts
+        // at its own default, so replacing the buffer must carry the client's
+        // version forward. Anything that decides "is this cached parse still
+        // valid" compares versions, and a reset to 1 would make an edited file
+        // look unchanged.
+        SetText(text, _codeDocument?.Version ?? 0);
+    }
 
+    /// <summary>
+    /// Replaces the buffer's text with <paramref name="text"/>, stamped with
+    /// <paramref name="version"/> - the client's <c>didChange</c> version, so the
+    /// document's version keeps tracking the editor's.
+    /// </summary>
+    internal void SetText(string text, ulong version)
+    {
         // Keep the owner: a parse drops a diagnostic when the buffer belongs to
         // no file, so replacing the document without it silently loses every
         // message for the edited text.
-        _codeDocument = new InMemoryCodeDocument(text) { Owner = this };
+        _codeDocument = new InMemoryCodeDocument(text, version) { Owner = this };
         _document = null;
         _verilogFile = null;
 
@@ -1905,6 +1939,12 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // the old instantiations. The versions are the data: the instance's
         // parse carries the source version it was parsed from, and the file's
         // current parse carries the text's version.
+        // The instance's cached result is only valid while the SOURCE it was
+        // parsed from is unchanged. The cache key (module name + parameter
+        // overrides) does not include the text, so an edited dependency would
+        // otherwise keep listing its previous instantiations under every parent.
+        // The document version is the client's didChange version (see SetText),
+        // so comparing it is what detects the edit.
         if (IsInstanceParseCurrent(instance, source)) return;
 
         SystemVerilogCore.Verilog.ParsedDocument? parsed = null;
@@ -1919,8 +1959,8 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         }
 
         instance.ParsedResult = parsed ?? source.ParsedDocument;
-        instanceParseGeneration.AddOrUpdate(
-            instance, new InstanceParseStamp { Generation = source.TextGeneration });
+        instanceParseVersion.AddOrUpdate(
+            instance, new InstanceParseStamp { Version = source.DocumentVersion });
     }
 
     /// <summary>
@@ -1931,34 +1971,33 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// The instance cache is keyed by module name and parameter overrides,
     /// neither of which changes when the TEXT does, and the node keeps its own
     /// result - so an edit under a dependency would otherwise keep listing the
-    /// previous instantiations under every parent. The document version cannot
-    /// answer this (a reloaded buffer starts at 0 again, see the note in
-    /// <see cref="SetText"/>), so this host stamps the source's own generation
-    /// when it parses the instance and compares it here.
+    /// previous instantiations under every parent. The source's document version
+    /// is the client's <c>didChange</c> version (see <see cref="SetText"/>), so
+    /// comparing it detects the edit.
     /// </para>
     /// </summary>
     private bool IsInstanceParseCurrent(
         SystemVerilogCore.Data.VerilogInstanceItem instance, InMemoryFile source)
     {
         if (instance.ParsedResult == null) return false;
-        return instanceParseGeneration.TryGetValue(instance, out InstanceParseStamp? stamp)
-            && stamp.Generation == source.TextGeneration;
+        return instanceParseVersion.TryGetValue(instance, out InstanceParseStamp? stamp)
+            && stamp.Version == source.DocumentVersion;
     }
 
     /// <summary>
-    /// The source generation each instance node was parsed from. Held weakly so
-    /// a node dropped by a tree update does not stay alive here.
+    /// The source version each instance node was parsed from. Held weakly so a
+    /// node dropped by a tree update does not stay alive here.
     /// </summary>
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<
-        SystemVerilogCore.Data.VerilogInstanceItem, InstanceParseStamp> instanceParseGeneration = new();
+        SystemVerilogCore.Data.VerilogInstanceItem, InstanceParseStamp> instanceParseVersion = new();
 
     /// <summary>
-    /// The generation an instance node was parsed from. A class because a
-    /// weak table's value cannot be an int.
+    /// The source version an instance node was parsed from. A class because a
+    /// weak table's value cannot be a bare value type.
     /// </summary>
     private sealed class InstanceParseStamp
     {
-        public int Generation;
+        public ulong Version;
     }
 
     /// <summary>
@@ -2709,12 +2748,11 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private SystemVerilogCore.Verilog.ParsedDocument? _parsedDocument;
 
     /// <summary>
-    /// Bumped every time the text is replaced. Instance nodes cache a parse
-    /// result per source file, and that cache must be invalidated when the text
-    /// changes; this counter is what makes the change observable (the document
-    /// version resets to 0 when the buffer is replaced).
+    /// The version of the current buffer: the client's <c>didChange</c> version,
+    /// so it tracks the editor's document version (see <see cref="SetText"/>).
+    /// Cached parse results compare against it to tell fresh from stale.
     /// </summary>
-    internal int TextGeneration { get; private set; }
+    internal ulong DocumentVersion => _codeDocument?.Version ?? 0;
 
     /// <summary>
     /// The real parser's result for this file (null until it has been parsed).
@@ -4145,10 +4183,26 @@ internal sealed class InMemoryCodeDocument : ISystemVerilogCodeDocument,
     private int[] _lineStarts;
 
     public InMemoryCodeDocument(string text)
+        : this(text, 1)
+    {
+    }
+
+    /// <summary>
+    /// Creates a buffer stamped with <paramref name="version"/>.
+    ///
+    /// <para>
+    /// The host passes the client's <c>didChange</c> version here, so the
+    /// document's <see cref="Version"/> tracks the editor's document version
+    /// instead of restarting at 1 whenever the buffer is replaced. Readers use it
+    /// to tell a cached parse result from a stale one, so a reset would make an
+    /// edited file look unchanged.
+    /// </para>
+    /// </summary>
+    public InMemoryCodeDocument(string text, ulong version)
     {
         _text = text ?? string.Empty;
         _lineStarts = ComputeLineStarts(_text);
-        Version = 1;
+        Version = version == 0 ? 1 : version;
     }
 
     public int Length => _text.Length;

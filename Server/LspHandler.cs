@@ -804,7 +804,9 @@ public sealed partial class LspHandler
 
         InMemoryProject project = GetOrCreateProjectForUri(uri);
         _openUris.Add(uri);
-        InMemoryFile file = project.AddOrUpdateFile(uri, UriToAbsolutePath(uri), text, isSystemVerilog);
+        InMemoryFile file = project.AddOrUpdateFile(
+            uri, UriToAbsolutePath(uri), text, isSystemVerilog,
+            ReadDocumentVersion(textDocumentProp));
         // When the client opened a single file without a workspace folder
         // (no rootUri / workspaceFolders in initialize), adopt the file's
         // directory as a workspace root. Otherwise the RTL hierarchy can only
@@ -970,7 +972,11 @@ public sealed partial class LspHandler
         InMemoryProject project = GetOrCreateProjectForUri(uri);
         ISystemVerilogFile? existing = project.FindFile(uri);
         bool isSystemVerilog = existing?.IsSystemVerilog ?? true;
-        InMemoryFile file = project.AddOrUpdateFile(uri, UriToAbsolutePath(uri), text, isSystemVerilog);
+        // Hand the client's document version to the buffer: cached parse results
+        // (an instance parsed with its parameter overrides) are validated against
+        // it, so an edit is what makes them stale.
+        InMemoryFile file = project.AddOrUpdateFile(
+            uri, UriToAbsolutePath(uri), text, isSystemVerilog, ReadDocumentVersion(td));
         // an edit means the buffer no longer matches the file on disk: the
         // hierarchy shows the editor's "unsaved edits" shine badge for it
         file.SetDirty(true);
@@ -2084,6 +2090,28 @@ public sealed partial class LspHandler
             return _core.GetOrCreateProject(rootName);
         }
         return _core.GetOrCreateProject("default");
+    }
+
+    /// <summary>
+    /// The document version carried by a <c>textDocument</c> object, or 0 when
+    /// the client did not send one.
+    ///
+    /// <para>
+    /// The version is stored on the buffer so cached parse results can be
+    /// validated against it: an instance parsed with parameter overrides stays
+    /// valid only while the source text is unchanged, and the version is the
+    /// client's own counter for that text.
+    /// </para>
+    /// </summary>
+    private static ulong ReadDocumentVersion(JsonElement textDocument)
+    {
+        if (!textDocument.TryGetProperty("version", out JsonElement version)) return 0;
+        return version.ValueKind switch
+        {
+            JsonValueKind.Number => version.TryGetUInt64(out ulong value) ? value : 0,
+            JsonValueKind.String => ulong.TryParse(version.GetString(), out ulong parsed) ? parsed : 0,
+            _ => 0,
+        };
     }
 
     /// <summary>

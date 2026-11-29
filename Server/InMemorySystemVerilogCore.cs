@@ -1189,9 +1189,29 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     ulong SystemVerilogCore.Documents.IVerilogSourceFile.VerilogTextDocumentVersion =>
         _codeDocument.Version;
 
+    /// <summary>
+    /// This project's parser settings, from the project rather than from a
+    /// plugin-side file.
+    /// </summary>
+    /// <remarks>
+    /// The project already answers <c>IVerilogProject.Settings</c> (the wrapped
+    /// settings over its own name spaces), so a file does not need to reach
+    /// through a plugin file to get the same object.
+    /// </remarks>
+    /// <summary>
+    /// This project's parser settings, from the project rather than from a
+    /// plugin-side file.
+    /// </summary>
+    /// <remarks>
+    /// The project answers <c>IVerilogProject.Settings</c> through an EXPLICIT
+    /// interface implementation, so the cast is required: reaching the property
+    /// through the concrete type binds to the base class's auto-property, which
+    /// nothing sets (null), and every consumer then reported "the project has no
+    /// Verilog property".
+    /// </remarks>
     SystemVerilogCore.Projects.IVerilogProjectSettings?
         SystemVerilogCore.Documents.IVerilogSourceFile.ProjectSettings =>
-        ParseFile.ProjectSettings;
+        (ProjectOwner as SystemVerilogCore.Projects.IVerilogProject)?.Settings;
 
     /// <summary>
     /// The project this file belongs to, as the source-file contract.

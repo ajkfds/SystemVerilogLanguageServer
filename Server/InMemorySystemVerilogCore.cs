@@ -1299,7 +1299,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         Id = id;
         AbsolutePath = absolutePath;
         IsSystemVerilog = isSystemVerilog;
-        _codeDocument = new InMemoryCodeDocument(text, version) { Owner = this };
+        _codeDocument = new SystemVerilogCore.Documents.EditableTextDocument(text, version, this);
     }
 
     /// <summary>
@@ -1318,7 +1318,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         {
             if (_built || _manualSymbols) return;
             _built = true;
-            BuildSymbols(((InMemoryCodeDocument)CodeDocument).GetText());
+            BuildSymbols(_codeDocument.GetText());
         }
     }
 
@@ -1356,7 +1356,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// <summary>
     /// Current text of the in-memory document.
     /// </summary>
-    internal string CodeDocumentText => ((InMemoryCodeDocument)CodeDocument).GetText();
+    internal string CodeDocumentText => _codeDocument.GetText();
 
     /// <summary>
     /// Replaces the document text (used by didSave when the saved content
@@ -1382,7 +1382,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // Keep the owner: a parse drops a diagnostic when the buffer belongs to
         // no file, so replacing the document without it silently loses every
         // message for the edited text.
-        _codeDocument = new InMemoryCodeDocument(text, version) { Owner = this };
+        _codeDocument = new SystemVerilogCore.Documents.EditableTextDocument(text, version, this);
         _document = null;
         _verilogFile = null;
 
@@ -3617,7 +3617,9 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     public string Id { get; }
     public string? AbsolutePath { get; }
     public bool IsSystemVerilog { get; }
-    private ISystemVerilogCodeDocument _codeDocument;
+    // The buffer is SystemVerilogCore's (Documents.EditableTextDocument), so the
+    // data layer owns it instead of this host borrowing a document type.
+    private SystemVerilogCore.Documents.EditableTextDocument _codeDocument;
     public ISystemVerilogCodeDocument CodeDocument => _codeDocument;
 
     /// <summary>Project this file belongs to (set by the project on add).</summary>
@@ -3703,7 +3705,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             return parserTokens;
         }
         return _cachedTokens ??= NormalizeTokens(
-            LightweightParser.Parse(((InMemoryCodeDocument)CodeDocument).GetText()).Tokens);
+            LightweightParser.Parse(_codeDocument.GetText()).Tokens);
     }
 
     /// <summary>
@@ -4169,188 +4171,6 @@ internal sealed class InMemoryBlock : ISystemVerilogBuildingBlock
     public ISystemVerilogBuildingBlock? Owner => null;
 }
 
-internal sealed class InMemoryCodeDocument : ISystemVerilogCodeDocument,
-    SystemVerilogCore.Documents.IVerilogTextDocument
-{
-    private string _text;
-    private int[] _lineStarts;
-
-    public InMemoryCodeDocument(string text)
-        : this(text, 1)
-    {
-    }
-
-    /// <summary>
-    /// Creates a buffer stamped with <paramref name="version"/>.
-    ///
-    /// <para>
-    /// The host passes the client's <c>didChange</c> version here, so the
-    /// document's <see cref="Version"/> tracks the editor's document version
-    /// instead of restarting at 1 whenever the buffer is replaced. Readers use it
-    /// to tell a cached parse result from a stale one, so a reset would make an
-    /// edited file look unchanged.
-    /// </para>
-    /// </summary>
-    public InMemoryCodeDocument(string text, ulong version)
-    {
-        _text = text ?? string.Empty;
-        _lineStarts = ComputeLineStarts(_text);
-        Version = version == 0 ? 1 : version;
-    }
-
-    public int Length => _text.Length;
-    public int LineCount => _lineStarts.Length;
-    public ulong Version { get; private set; }
-
-    // ---- IVerilogTextDocument --------------------------------------------
-    // The parser writes colour spans, diagnostic marks and fold regions into
-    // the buffer it tokenises. This host reads the colours back (semantic
-    // tokens) and ignores the marks / foldings (it reports diagnostics and
-    // folding ranges from the parse result instead), so those are no-ops here.
-
-    /// <summary>Colour spans, in document order, as (index, length, palette).</summary>
-    internal List<SystemVerilogCore.Documents.VerilogColorSpan> Colors { get; } = new();
-
-    void SystemVerilogCore.Documents.IVerilogTextDocument.SetColorAt(int index, byte colorIndex, int length)
-    {
-        if (length <= 0) return;
-        Colors.Add(new SystemVerilogCore.Documents.VerilogColorSpan(index, length, colorIndex));
-    }
-
-    /// <summary>The colour spans the parser painted into this buffer.</summary>
-    IReadOnlyList<SystemVerilogCore.Documents.VerilogColorSpan>
-        SystemVerilogCore.Documents.IVerilogTextDocument.GetColorSpans() => Colors;
-
-    /// <summary>No-op: this host reports diagnostics from the parse result.</summary>
-    void SystemVerilogCore.Documents.IVerilogTextDocument.SetMarkAt(int index, int length, byte markIndex)
-    {
-    }
-
-    /// <summary>Fold regions the parser recorded on this buffer.</summary>
-    internal List<SystemVerilogCore.Documents.VerilogFoldRegion> FoldRegions { get; } = new();
-
-    void SystemVerilogCore.Documents.IVerilogTextDocument.AppendBlock(int startIndex, int lastIndex) =>
-        FoldRegions.Add(new SystemVerilogCore.Documents.VerilogFoldRegion(startIndex, lastIndex, null));
-
-    void SystemVerilogCore.Documents.IVerilogTextDocument.AppendBlock(
-        int startIndex, int lastIndex, string name, bool defaultClose) =>
-        FoldRegions.Add(new SystemVerilogCore.Documents.VerilogFoldRegion(startIndex, lastIndex, name));
-
-    /// <summary>The fold regions the parser recorded on this buffer.</summary>
-    IReadOnlyList<SystemVerilogCore.Documents.VerilogFoldRegion>
-        SystemVerilogCore.Documents.IVerilogTextDocument.GetFoldRegions() => FoldRegions;
-
-    string SystemVerilogCore.Documents.IVerilogTextDocument.CreateString() => _text;
-
-    string SystemVerilogCore.Documents.IVerilogTextDocument.CreateString(int startIndex, int length) =>
-        GetText(startIndex, length);
-
-    int SystemVerilogCore.Documents.IVerilogTextDocument.GetLineLength(int line) => GetLineText(line).Length;
-
-    /// <summary>A fresh buffer with the same text; colours are not carried over.</summary>
-    SystemVerilogCore.Documents.IVerilogTextDocument
-        SystemVerilogCore.Documents.IVerilogTextDocument.CreateSnapshot() =>
-        new InMemoryCodeDocument(_text);
-
-    /// <summary>
-    /// The file this buffer belongs to, so a parse can attach diagnostics to it.
-    ///
-    /// <para>
-    /// A parse drops a message when the buffer belongs to no file (there would be
-    /// nothing to attach it to), so this must be set for the host's diagnostics
-    /// to survive.
-    /// </para>
-    /// </summary>
-    internal SystemVerilogCore.Documents.IVerilogDocumentFile? Owner { get; set; }
-
-    SystemVerilogCore.Documents.IVerilogDocumentFile?
-        SystemVerilogCore.Documents.IVerilogTextDocument.File => Owner;
-
-    public char GetCharAt(int index) => index < 0 || index >= _text.Length ? '\0' : _text[index];
-
-    public string GetText(int startIndex, int length)
-    {
-        if (startIndex < 0) startIndex = 0;
-        if (startIndex >= _text.Length) return string.Empty;
-        if (startIndex + length > _text.Length) length = _text.Length - startIndex;
-        return _text.Substring(startIndex, length);
-    }
-
-    public string GetText() => _text;
-
-    public string GetLineText(int line)
-    {
-        if (line < 0 || line >= _lineStarts.Length) return string.Empty;
-        int start = _lineStarts[line];
-        int end = line + 1 < _lineStarts.Length ? _lineStarts[line + 1] : _text.Length;
-        while (end > start && (_text[end - 1] == '\n' || _text[end - 1] == '\r'))
-        {
-            end--;
-        }
-        return _text.Substring(start, end - start);
-    }
-
-    public int GetLineAt(int index)
-    {
-        if (_lineStarts.Length == 0) return 0;
-        int lo = 0, hi = _lineStarts.Length - 1;
-        while (lo < hi)
-        {
-            int mid = (lo + hi + 1) / 2;
-            if (_lineStarts[mid] <= index) lo = mid; else hi = mid - 1;
-        }
-        return lo;
-    }
-
-    public int GetLineStartIndex(int line)
-    {
-        if (line < 0) return 0;
-        if (line >= _lineStarts.Length) return _text.Length;
-        return _lineStarts[line];
-    }
-
-    public int GetLineLength(int line) => GetLineText(line).Length;
-
-    public bool TryGetWord(int index, out int wordStart, out int wordLength)
-    {
-        wordStart = 0;
-        wordLength = 0;
-        if (index < 0 || index >= _text.Length) return false;
-        char c = _text[index];
-        if (!IsWordChar(c)) return false;
-
-        int s = index;
-        while (s > 0 && IsWordChar(_text[s - 1])) s--;
-        int e = index;
-        while (e < _text.Length && IsWordChar(_text[e])) e++;
-        wordStart = s;
-        wordLength = e - s;
-        return true;
-    }
-
-    private static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_' || c == '$';
-
-    private static int[] ComputeLineStarts(string text)
-    {
-        if (text.Length == 0) return new[] { 0 };
-        int count = 1;
-        for (int i = 0; i < text.Length; i++)
-        {
-            if (text[i] == '\n') count++;
-        }
-        int[] starts = new int[count];
-        starts[0] = 0;
-        int idx = 1;
-        for (int i = 0; i < text.Length; i++)
-        {
-            if (text[i] == '\n' && idx < count)
-            {
-                starts[idx++] = i + 1;
-            }
-        }
-        return starts;
-    }
-}
 
 internal sealed class InMemoryDocument : ISystemVerilogDocument
 {

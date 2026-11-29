@@ -177,7 +177,12 @@ public sealed partial class LspHandler
         // prepared here - the old PrepareItemTree pass existed only because the
         // editor's Updater was the sole producer of the item tree.
 
-        return file.GetPluginVerilogFilePublic();
+        // The parse result, name spaces and buffer live on this object, so the
+        // menu's "has it been parsed" gate can be answered without the plugin
+        // item. The simulation-setup row is the exception (its collector is still
+        // the plugin's SimulationSetup) and asks for the plugin item itself.
+        file.EnsureBuiltForResolve();
+        return file;
     }
 
     /// <summary>
@@ -200,18 +205,26 @@ public sealed partial class LspHandler
     /// <c>VerilogModuleInstance</c>.
     /// </para>
     /// </remarks>
-    private static string? BuildSimulationSetupText(
+    private string? BuildSimulationSetupText(
         SystemVerilogCore.Menus.NavigateNodeMenuContext context)
     {
-        // SimulationSetup walks the plugin's item tree, so the contract file has
-        // to be one of the plugin's items. The cast is the host's business: the
-        // builder never sees it.
+        // SimulationSetup is still the plugin's implementation, so it needs the
+        // plugin's file type. The contract file is what the menu carries; this is
+        // the host turning it back into the type its own collector wants - the
+        // same narrowing the editor does when it hands over a VerilogFile.
         pluginVerilog.Data.IVerilogRelatedFile? file =
             context.File as pluginVerilog.Data.IVerilogRelatedFile;
+        if (file == null)
+        {
+            // The context carries the contract file; this host's collector wants
+            // its plugin item. Resolve it from the file's own identity.
+            file = ResolvePluginItemFor(context.File);
+        }
         if (file == null) return null;
 
         SystemVerilogCore.Verilog.ParsedDocument? parsedDocument =
-            file.VerilogParsedResult as SystemVerilogCore.Verilog.ParsedDocument;
+            (file as SystemVerilogCore.Documents.IVerilogSourceFile)?.VerilogParsedResult
+                as SystemVerilogCore.Verilog.ParsedDocument;
         if (parsedDocument?.Root == null) return null;
 
         // Pick the building block this node represents: the instance's own

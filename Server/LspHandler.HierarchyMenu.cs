@@ -208,23 +208,13 @@ public sealed partial class LspHandler
     private string? BuildSimulationSetupText(
         SystemVerilogCore.Menus.NavigateNodeMenuContext context)
     {
-        // SimulationSetup is still the plugin's implementation, so it needs the
-        // plugin's file type. The contract file is what the menu carries; this is
-        // the host turning it back into the type its own collector wants - the
-        // same narrowing the editor does when it hands over a VerilogFile.
-        pluginVerilog.Data.IVerilogRelatedFile? file =
-            context.File as pluginVerilog.Data.IVerilogRelatedFile;
-        if (file == null)
-        {
-            // The context carries the contract file; this host's collector wants
-            // its plugin item. Resolve it from the file's own identity.
-            file = ResolvePluginItemFor(context.File);
-        }
+        // The collector is SystemVerilogCore's now, so it takes the contract file
+        // the menu carries - no narrowing to a host type.
+        SystemVerilogCore.Documents.IVerilogSourceFile? file = context.File;
         if (file == null) return null;
 
         SystemVerilogCore.Verilog.ParsedDocument? parsedDocument =
-            (file as SystemVerilogCore.Documents.IVerilogSourceFile)?.VerilogParsedResult
-                as SystemVerilogCore.Verilog.ParsedDocument;
+            file.VerilogParsedResult as SystemVerilogCore.Verilog.ParsedDocument;
         if (parsedDocument?.Root == null) return null;
 
         // Pick the building block this node represents: the instance's own

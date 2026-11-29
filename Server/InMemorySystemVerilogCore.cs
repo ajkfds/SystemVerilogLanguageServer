@@ -1751,8 +1751,10 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         if (node is SystemVerilogCore.Data.VerilogInstanceItem instance
             && instance.InstancedBuildingBlock?.NameReference != null)
         {
+            // Through the source-file contract: narrowing to the editor's file
+            // type left the position null for a host that is not the editor.
             SystemVerilogCore.Documents.IVerilogTextDocument? instancedDocument =
-                (instance.InstancedBuildingBlock.File as CodeEditor2.Data.TextFile)?.CodeDocument;
+                instance.InstancedBuildingBlock.File?.VerilogTextDocument;
             if (instancedDocument != null)
             {
                 int index = instance.InstancedBuildingBlock.NameReference.Index;
@@ -2874,7 +2876,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // lookup, and this host's item is not in `_pluginItems` under the key the
         // include lookup derives. Removing `_pluginItems` therefore comes first.
         return SystemVerilogCore.Parsing.ParseEngine.ParseSystemVerilogAsync(
-            text, verilogFile, null, _codeDocument);
+            text, this, null, _codeDocument);
     }
 
     /// <summary>

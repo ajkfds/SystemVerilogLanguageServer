@@ -1228,7 +1228,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </para>
     /// </summary>
     string SystemVerilogCore.Documents.IVerilogSourceFile.FileRelativePath =>
-        ParseFile.FileRelativePath;
+        ProjectOwner?.GetProjectRelativePath(AbsolutePath) ?? Id;
 
     bool SystemVerilogCore.Documents.IVerilogSourceFile.IsSystemVerilog => IsSystemVerilog;
 

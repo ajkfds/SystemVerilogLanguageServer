@@ -177,10 +177,10 @@ public sealed partial class LspHandler
         // prepared here - the old PrepareItemTree pass existed only because the
         // editor's Updater was the sole producer of the item tree.
 
-        // The parse result, name spaces and buffer live on this object, so the
-        // menu's "has it been parsed" gate can be answered without the plugin
-        // item. The simulation-setup row is the exception (its collector is still
-        // the plugin's SimulationSetup) and asks for the plugin item itself.
+        // The parse result, name spaces and buffer live on this object, so both
+        // the menu's "has it been parsed" gate and the simulation-setup
+        // collector (SystemVerilogCore.Data.SimulationSetup) read it through the
+        // contract.
         file.EnsureBuiltForResolve();
         return file;
     }
@@ -191,12 +191,11 @@ public sealed partial class LspHandler
     /// </summary>
     /// <remarks>
     /// <para>
-    /// This is the one row whose answer a UI-free builder cannot produce: it
-    /// walks the host's item tree (the editor's project / the server's
-    /// workspace), so <c>NavigateNodeMenuContext.SimulationSetupText</c> carries
-    /// this callback instead. The collection itself is the plugin's
-    /// <c>SimulationSetup</c>, so the editor and VS Code report the same list
-    /// rather than two implementations.
+    /// The collector lives in <c>SystemVerilogCore.Data.SimulationSetup</c>, so
+    /// the editor and VS Code report the same list rather than two
+    /// implementations. The host supplies only the callback
+    /// (<c>NavigateNodeMenuContext.SimulationSetupText</c>) because the row's
+    /// text is a presentation choice.
     /// </para>
     /// <para>
     /// Instance nodes are passed as the instance file (not the base file),

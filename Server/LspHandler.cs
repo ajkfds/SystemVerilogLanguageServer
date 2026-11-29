@@ -293,10 +293,10 @@ public sealed partial class LspHandler
             // this the hierarchy file operations and the node menu's simulation
             // setup produced paths under the placeholder temp directory.
             project.SetPluginRootPath(root);
-            // The plugin item tree is keyed by the workspace-relative path, so
-            // it can only be built once the root is known. `include resolution
-            // goes through that tree (WordScanner.parseInclude).
-            project.RebuildPluginItemTree();
+            // The item tree is keyed by the workspace-relative path, so it can
+            // only be built once the root is known. `include resolution goes
+            // through that tree (WordScanner.parseInclude).
+            project.RebuildItemTree();
         }
 
         // initialize must answer immediately: reading and parsing every source
@@ -770,8 +770,8 @@ public sealed partial class LspHandler
         }
 
         // the relative path of every known file depends on the roots, so the
-        // plugin item tree (used by `include resolution) must be re-keyed
-        project.RebuildPluginItemTree();
+        // item tree (used by `include resolution) must be re-keyed
+        project.RebuildItemTree();
         RescanWorkspaceFiles(project);
         // the workspace layout changed: the tree must redraw
         PushHierarchyInvalidated("didChangeWorkspaceFolders");
@@ -851,10 +851,10 @@ public sealed partial class LspHandler
         if (!project.WorkspaceRoots.Contains(directory)) project.WorkspaceRoots.Add(directory);
         project.SetPluginRootPath(directory);
 
-        // the root was unknown when the file was registered, so its plugin item
-        // entry (if any) was keyed by the URI; re-key the whole tree now that
-        // the workspace-relative paths can be computed
-        project.RebuildPluginItemTree();
+        // the root was unknown when the file was registered, so its entry (if
+        // any) was keyed by the URI; re-key the whole tree now that the
+        // workspace-relative paths can be computed
+        project.RebuildItemTree();
 
         // Deliberately no scan / parse here. The hierarchy tree is built from
         // the directory listing, and parsing every source file of a large
@@ -892,7 +892,7 @@ public sealed partial class LspHandler
             if (!_workspaceRoots.Contains(directory)) _workspaceRoots.Add(directory);
             if (!project.WorkspaceRoots.Contains(directory)) project.WorkspaceRoots.Add(directory);
             project.SetPluginRootPath(directory);
-            project.RebuildPluginItemTree();
+            project.RebuildItemTree();
 
             // no eager scan / parse: the tree is built from the directory
             // listing and files are parsed lazily when expanded

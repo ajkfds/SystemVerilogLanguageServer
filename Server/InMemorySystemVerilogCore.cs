@@ -332,25 +332,6 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     internal List<string> WorkspaceRoots { get; } = new();
 
     /// <summary>
-    /// Plugin-side item tree registration, keyed by project-relative path.
-    ///
-    /// <para>
-    /// The plugin resolves <c>`include</c> targets exclusively through the
-    /// plugin <see cref="CodeEditor2.Data.Project"/>'s item tree
-    /// (<c>Project.FindItems</c> / <c>Project.SearchFile</c> /
-    /// <c>Project.GetItem</c>, see <c>WordScanner.parseInclude</c> and
-    /// <c>VerilogHeaderInstance.Create</c>). The LSP host never builds that
-    /// tree — it only keeps <see cref="InMemoryFile"/> entries — so every
-    /// <c>`include</c> reported "file not found" even though the target had
-    /// been loaded from disk. The editor builds the tree in
-    /// <c>Folder.UpdateAsync</c>, which is why the same project resolves
-    /// includes correctly in RtlEditor.
-    /// </para>
-    /// </summary>
-    private readonly Dictionary<string, CodeEditor2.Data.TextFile> _pluginItems =
-        new(StringComparer.Ordinal);
-
-    /// <summary>
     /// The host's own item tree, from <see cref="SystemVerilogCore.Data"/>.
     ///
     /// <para>
@@ -364,8 +345,8 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     internal SystemVerilogCore.Data.VerilogItemProject ItemTree { get; } =
         new() { Name = "root" };
 
-    /// <summary>Guards <see cref="_pluginItems"/> and the plugin item tree.</summary>
-    private readonly object _pluginItemLock = new();
+    /// <summary>Guards <see cref="ItemTree"/> while files are added or removed.</summary>
+    private readonly object _itemTreeLock = new();
 
     /// <summary>
     /// Points the shared plugin project at the workspace root, so that the
@@ -458,35 +439,20 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         if (_files.TryGetValue(id, out InMemoryFile? existing))
         {
             existing.SetText(text, version);
-            // Keep the plugin item in sync exactly like the create path does:
-            // it carries the text the editor's Updater reads and drops the
+            // Keep the item tree entry in sync exactly like the create path
+            // does: it carries the text the tree's consumers read and drops the
             // per-instance parse cache so an expand re-parses the new text.
-            RegisterPluginItem(existing);
+            RegisterItemTreeEntry(existing);
             return existing;
         }
 
         InMemoryFile file = new(id, absolutePath, isSystemVerilog, text, version);
         file.ProjectOwner = this;
         _files[id] = file;
-        // keep the plugin item tree in sync: `include resolution goes through
-        // it (see RegisterPluginItem)
-        RegisterPluginItem(file);
+        // keep the item tree in sync: `include resolution goes through it
+        // (see RegisterItemTreeEntry)
+        RegisterItemTreeEntry(file);
         return file;
-    }
-
-    /// <summary>
-    /// Returns the plugin item tree entry for <paramref name="relativePath"/>
-    /// (the <see cref="pluginVerilog.Data.VerilogFile"/> /
-    /// <see cref="pluginVerilog.Data.VerilogHeaderFile"/> the editor's
-    /// NavigatePanel update code operates on), or null when the file has not
-    /// been registered (no workspace root yet).
-    /// </summary>
-    internal CodeEditor2.Data.TextFile? GetPluginItem(string relativePath)
-    {
-        lock (_pluginItemLock)
-        {
-            return _pluginItems.TryGetValue(relativePath, out CodeEditor2.Data.TextFile? item) ? item : null;
-        }
     }
 
     /// <summary>
@@ -544,53 +510,51 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     }
 
     /// <summary>
-    /// Registers (or refreshes) the plugin-side item tree entry for
-    /// <paramref name="file"/>.
+    /// Registers (or refreshes) the item tree entry for <paramref name="file"/>.
     ///
     /// <para>
-    /// <c>WordScanner.parseInclude</c> resolves an include target only through
-    /// the plugin <see cref="CodeEditor2.Data.Project"/> item tree
-    /// (<c>FindItems</c> / <c>SearchFile</c>) and
-    /// <c>VerilogHeaderInstance.Create</c> only through
-    /// <c>Project.GetItem</c>. The LSP host keeps its own
-    /// <see cref="InMemoryFile"/> table and never built that tree, so every
-    /// <c>`include</c> reported "file not found" although the target had been
-    /// loaded from disk. The editor builds the tree in
-    /// <c>Folder.UpdateAsync</c>, which is why the same project resolves
-    /// includes in RtlEditor.
-    /// </para>
-    ///
-    /// <para>
-    /// The tree is keyed by the workspace-relative path with '/' separators
-    /// (the form <c>parseInclude</c> compares against after normalising
-    /// backslashes). <c>Item.GetItem</c> accepts both separators, so the
-    /// lookup works on Windows and Linux alike.
+    /// <c>WordScanner.parseInclude</c> resolves an include target through the
+    /// project's item tree, and the parser's <c>IVerilogItemTree</c> /
+    /// the include factory walk the same structure. The tree is this project's
+    /// own (<see cref="ItemTree"/>), keyed by the workspace-relative path with
+    /// '/' separators (the form <c>parseInclude</c> compares against after
+    /// normalising backslashes). <c>Item.GetItem</c> accepts both separators,
+    /// so the lookup works on Windows and Linux alike.
     /// </para>
     /// </summary>
-    internal void RegisterPluginItem(InMemoryFile file)
+    internal void RegisterItemTreeEntry(InMemoryFile file)
     {
         string? relativePath = GetProjectRelativePath(file.AbsolutePath);
         if (string.IsNullOrEmpty(relativePath)) return;
 
-        lock (_pluginItemLock)
+        lock (_itemTreeLock)
         {
-            // Also register in the UI-free tree: the file IS a node of it
-            // (InMemoryFile derives from VerilogItem), so the hierarchy, the
-            // include factory and the parser's item-tree contract can all walk
-            // the same structure.
-            RegisterInItemTree(file, relativePath);
+            // The file IS a node of the UI-free tree (InMemoryFile derives from
+            // VerilogItem), so the hierarchy, the include factory and the
+            // parser's item-tree contract all walk the same structure.
+            PlaceInItemTree(file, relativePath);
 
-            CodeEditor2.Data.TextFile textFile = GetOrCreatePluginItem(relativePath, file.IsSystemVerilog);
-            SetPluginItemText(textFile, file.CodeDocumentText);
-            // The file's text changed: the per-instance parse results this file
-            // produced for its instances are now stale. Drop them so an expand
-            // re-parses the source and shows the current instantiations (the
-            // editor's re-parse loop does this; the LSP host has none).
-            // Through the cache contract: dropping the instance results is a
-            // host operation, and a host that drives its own buffer (this one)
-            // has no editor re-parse loop to notice the stale entries.
-            (textFile as SystemVerilogCore.Documents.IVerilogSourceFileInstanceCache)
+            // The text changed: the per-instance parse results this file produced
+            // are stale. Drop them so an expand re-parses the current source.
+            (file as SystemVerilogCore.Documents.IVerilogSourceFileInstanceCache)
                 ?.ClearInstanceParsedDocuments();
+        }
+    }
+
+    /// <summary>
+    /// Re-registers every known file after the workspace roots changed (a root
+    /// inferred from an opened file, or a folder added to the workspace). The
+    /// relative path of a file depends on the root, so entries registered before
+    /// the root was known must be re-keyed.
+    /// </summary>
+    internal void RebuildItemTree()
+    {
+        lock (_itemTreeLock)
+        {
+            foreach (InMemoryFile file in _files.Values)
+            {
+                RegisterItemTreeEntry(file);
+            }
         }
     }
 
@@ -604,7 +568,7 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// structure instead of three views of the same thing.
     /// </para>
     /// </summary>
-    private void RegisterInItemTree(InMemoryFile file, string relativePath)
+    private void PlaceInItemTree(InMemoryFile file, string relativePath)
     {
         SystemVerilogCore.Data.VerilogItem parent = EnsureFolder(relativePath);
         string name = relativePath;
@@ -653,181 +617,6 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         return current;
     }
 
-    /// <summary>
-    /// Subscribes <paramref name="item"/> to the data layer's change
-    /// notification and forwards it to the client as
-    /// <c>rtl/hierarchyInvalidated</c>.
-    ///
-    /// <para>
-    /// This is the language-server counterpart of the editor's
-    /// <c>NavigatePanelNode</c> subscription. The data layer
-    /// (<see cref="CodeEditor2.Data.Item.PresentationChanged"/>) only announces
-    /// "this item changed"; the editor repaints its UI node on the UI thread,
-    /// while the server has no UI thread and instead tells the client to
-    /// re-fetch the tree. Subscribing here is what keeps the VS Code tree in
-    /// sync after a background parse, exactly like the editor's icon refresh.
-    /// </para>
-    ///
-    /// <para>
-    /// Subscribed once per item, when the item is first created (see
-    /// <see cref="GetOrCreatePluginItem"/>), so no duplicate handlers pile up.
-    /// </para>
-    /// </summary>
-    private void SubscribePluginItemNotifications(CodeEditor2.Data.Item item)
-    {
-        item.PresentationChanged += OnPluginItemPresentationChanged;
-    }
-
-    /// <summary>
-    /// Raises <c>rtl/hierarchyInvalidated</c> when a plugin item's parse result
-    /// changed. The handler must not throw: it runs inside the parser's
-    /// completion path, where an exception would abort the whole parse.
-    /// </summary>
-    private void OnPluginItemPresentationChanged(CodeEditor2.Data.Item item)
-    {
-        try
-        {
-            // The owner holds the host callback (one handler per LSP session);
-            // a standalone project (tests) has no owner and drops the event.
-            _owner?.PresentationChangedNotification?.Invoke("presentationChanged");
-        }
-        catch
-        {
-            // never let a notification failure break parsing
-        }
-    }
-
-    /// <summary>
-    /// Re-registers every known file after the workspace roots changed (a root
-    /// inferred from an opened file, or a folder added to the workspace). The
-    /// relative path of a file depends on the root, so entries registered
-    /// before the root was known must be re-keyed.
-    /// </summary>
-    internal void RebuildPluginItemTree()
-    {
-        lock (_pluginItemLock)
-        {
-            foreach (InMemoryFile file in _files.Values)
-            {
-                RegisterPluginItem(file);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Returns the plugin item for <paramref name="relativePath"/>, creating
-    /// the intermediate folders and the file item on first use. The item type
-    /// must be a <see cref="pluginVerilog.Data.VerilogFile"/> /
-    /// <see cref="pluginVerilog.Data.VerilogHeaderFile"/>: the include parse
-    /// snapshots the item's <c>CodeDocument</c> and requires
-    /// <c>TextFile as IVerilogRelatedFile</c> to be non-null.
-    /// </summary>
-    private CodeEditor2.Data.TextFile GetOrCreatePluginItem(string relativePath, bool isSystemVerilog)
-    {
-        if (_pluginItems.TryGetValue(relativePath, out CodeEditor2.Data.TextFile? existing))
-        {
-            return existing;
-        }
-
-        string name = relativePath;
-        string directory = string.Empty;
-        int slash = relativePath.LastIndexOf('/');
-        if (slash >= 0)
-        {
-            name = relativePath.Substring(slash + 1);
-            directory = relativePath.Substring(0, slash);
-        }
-
-        CodeEditor2.Data.Folder parent = EnsurePluginFolder(directory);
-
-        // Ask the project which file type the path is, instead of guessing from
-        // the extension: `Project.GetFileType` also applies the project's
-        // `.fileClassify` overrides, which is how a workspace declares that
-        // "*.inc is a Verilog header". Guessing here made the LSP host ignore
-        // that file entirely while the editor honoured it.
-        CodeEditor2.Data.TextFile item;
-        string? fileTypeId = PluginProject.GetFileType(relativePath)?.ID;
-        if (string.Equals(fileTypeId, pluginVerilog.FileTypes.VerilogHeaderFile.TypeID, StringComparison.Ordinal)
-            || name.EndsWith(".svh", StringComparison.OrdinalIgnoreCase)
-            || name.EndsWith(".vh", StringComparison.OrdinalIgnoreCase))
-        {
-            item = new pluginVerilog.Data.VerilogHeaderFile
-            {
-                Name = name,
-                Project = PluginProject,
-                RelativePath = relativePath,
-            };
-        }
-        else
-        {
-            item = new pluginVerilog.Data.VerilogFile
-            {
-                Name = name,
-                Project = PluginProject,
-                RelativePath = relativePath,
-                SystemVerilog = isSystemVerilog,
-            };
-        }
-
-        parent.Items.AddOrUpdate(name, item);
-        _pluginItems[relativePath] = item;
-        // Forward this item's data-layer changes to the client as
-        // rtl/hierarchyInvalidated (the LSP counterpart of the editor's
-        // NavigatePanelNode subscription). Subscribed once, at creation, so
-        // handlers never accumulate.
-        SubscribePluginItemNotifications(item);
-        return item;
-    }
-
-    /// <summary>
-    /// Creates the intermediate folders for a workspace-relative directory
-    /// ("a/b/c") under the plugin project and returns the deepest one.
-    /// </summary>
-    private CodeEditor2.Data.Folder EnsurePluginFolder(string directoryRelative)
-    {
-        if (string.IsNullOrEmpty(directoryRelative)) return PluginProject;
-
-        CodeEditor2.Data.Item current = PluginProject;
-        string accumulated = string.Empty;
-        foreach (string part in directoryRelative.Split('/'))
-        {
-            if (part.Length == 0) continue;
-            accumulated = accumulated.Length == 0 ? part : accumulated + "/" + part;
-
-            if (current.Items.TryGetValue(part, out CodeEditor2.Data.Item? found) && found != null)
-            {
-                current = found;
-                continue;
-            }
-
-            // Folder.Create derives Name from the platform separator, so pass
-            // the accumulated path with that separator while keeping the item
-            // key (and RelativePath) in the '/' form the include lookup uses.
-            CodeEditor2.Data.Folder folder = CodeEditor2.Data.Folder.Create(
-                accumulated.Replace('/', Path.DirectorySeparatorChar), PluginProject, current);
-            current.Items.AddOrUpdate(part, folder);
-            current = folder;
-        }
-        return (CodeEditor2.Data.Folder)current;
-    }
-
-    /// <summary>
-    /// Assigns the text to the plugin item's <c>CodeDocument</c>. The setter is
-    /// not public in a UI-less host (FileCheckAsync is UI dependent), so
-    /// reflection is used — the same approach as the sv-tests harness.
-    /// </summary>
-    private static void SetPluginItemText(CodeEditor2.Data.TextFile textFile, string text)
-    {
-        pluginVerilog.CodeEditor.CodeDocument document =
-            new pluginVerilog.CodeEditor.CodeDocument(text);
-
-        System.Reflection.PropertyInfo? property = typeof(CodeEditor2.Data.TextFile).GetProperty(
-            "CodeDocument",
-            System.Reflection.BindingFlags.Instance
-            | System.Reflection.BindingFlags.Public
-            | System.Reflection.BindingFlags.NonPublic);
-        property?.SetValue(textFile, document);
-    }
 
     /// <summary>
     /// Registers a workspace file, keeping the existing entry (and therefore
@@ -866,24 +655,19 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     {
         if (_files.TryRemove(id, out InMemoryFile? removed))
         {
-            RemovePluginItem(removed);
+            RemoveItemTreeEntry(removed);
         }
     }
 
     /// <summary>
-    /// Drops the plugin item tree entry of a file that left the project, so a
-    /// later <c>`include</c> does not resolve to a stale item.
+    /// Drops the item tree entry of a file that left the project, so a later
+    /// <c>`include</c> does not resolve to a stale item.
     /// </summary>
-    private void RemovePluginItem(InMemoryFile file)
+    private void RemoveItemTreeEntry(InMemoryFile file)
     {
-        string? relativePath = GetProjectRelativePath(file.AbsolutePath);
-        if (string.IsNullOrEmpty(relativePath)) return;
-
-        lock (_pluginItemLock)
+        lock (_itemTreeLock)
         {
-            if (!_pluginItems.TryGetValue(relativePath, out CodeEditor2.Data.TextFile? item)) return;
-            _pluginItems.Remove(relativePath);
-            item.Parent?.Items.TryRemove(item.Name);
+            file.Parent?.Items.TryRemove(file.Name);
         }
     }
 
@@ -1224,7 +1008,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// <para>
     /// This value is part of the instance parse-cache key
     /// (<c>ParsedDocument.KeyGenerator</c>). The reader builds that key from the
-    /// instance wrapper, whose path is the plugin item's <c>RelativePath</c>; if
+    /// instance wrapper, whose path is the item's <c>RelativePath</c>; if
     /// this host derived the path independently the two keys could differ (a
     /// file outside the workspace root falls back to the document URI) and the
     /// parameter-overridden result would never be found - the instance click
@@ -1452,7 +1236,6 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // message for the edited text.
         _codeDocument = new SystemVerilogCore.Documents.EditableTextDocument(text, version, this);
         _document = null;
-        _verilogFile = null;
 
         // The cached parse result describes the OLD text, so it must not be
         // reused: mark the file unbuilt and drop the symbol tables. A fresh
@@ -1521,8 +1304,6 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             _parsedDocument = null;
             _document = null;
             _built = false;
-            // drop the cached plugin file so the new parse uses a fresh document
-            _verilogFile = null;
         }
         EnsureBuilt();
     }
@@ -1556,10 +1337,9 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// The root node of this file's instance tree.
     ///
     /// <para>
-    /// The click path walks the same tree the listing shows, so both start here
-    /// instead of from the editor's item tree. Identity is taken from this
-    /// in-memory file (the plugin item would give the same values - the item
-    /// tree is keyed by this relative path).
+    /// The click path walks the same tree the listing shows, so both start here.
+    /// Identity is taken from this in-memory file - it IS the tree node, so
+    /// there is nothing to copy.
     /// </para>
     /// </summary>
     internal SystemVerilogCore.Data.VerilogItem CreateTreeNode() => this;
@@ -1581,9 +1361,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </para>
     ///
     /// <para>
-    /// The plugin item is the one registered in the shared
-    /// <see cref="InMemoryProject.PluginProject"/> item tree (see
-    /// <see cref="InMemoryProject.RegisterPluginItem"/>); the Updater runs
+    /// The tree nodes come from the UI-free tree builder and the Updater runs
     /// UI-free (it only touches <c>Data.Item.Items</c>), which the LSP host
     /// relies on.
     /// </para>
@@ -1708,12 +1486,9 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // Same reason as ParseSystemVerilog: the instance result is recorded on
         // the plugin file, which is where InstanceTextFile.ParsedDocument reads
         // it back from (keyed by module name + parameter overrides).
-        pluginVerilog.Data.VerilogFile? pluginFile = source.GetPluginVerilogFileForParse();
-        if (pluginFile == null) return null;
-
         return SystemVerilogCore.Parsing.ParseEngine.ParseInstanceAsync(
             source.CodeDocumentText,
-            pluginFile,
+            source,
             moduleName,
             overrides,
             null,
@@ -1925,34 +1700,6 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
-    /// Parses an instance whose <c>VerilogParsedDocument</c> is still missing
-    /// (an instance is parsed lazily on expand, like the editor). The file root
-    /// itself is already parsed by <see cref="EnsureBuilt"/>.
-    /// </summary>
-    private static void EnsureInstanceParsed(SystemVerilogCore.Documents.IVerilogSourceFile item)
-    {
-        // Re-parse when the parse result is stale: an instance caches the
-        // ParsedDocument produced from its source file (keyed by module +
-        // parameter overrides). When that source file is edited (didChange)
-        // the instance's cached parse still reflects the old text, so the
-        // hierarchy under a parent would keep showing the previous
-        // instantiations. CheckDirty() compares the document version and sets
-        // ReparseRequested, exactly like the editor; both are host concerns, so
-        // they stay behind the editor's file type.
-        if (item is not pluginVerilog.Data.IVerilogRelatedFile editorFile) return;
-        editorFile.CheckDirty();
-        if (editorFile.VerilogParsedDocument != null && !editorFile.ReparseRequested) return;
-
-        SystemVerilogCore.Parsing.IVerilogDocumentParser? parser =
-            item.CreateVerilogDocumentParser(
-                SystemVerilogCore.Parsing.VerilogParseMode.BackgroundParse, null);
-        if (parser == null) return;
-
-        parser.ParseAsync().GetAwaiter().GetResult();
-        item.AcceptVerilogParsedDocumentAsync(parser).GetAwaiter().GetResult();
-    }
-
-    /// <summary>
     /// Serialises the editor's Updater runs. The Updater swaps
     /// <c>Data.Item.Items</c> under its own semaphore; sharing one instance
     /// across files keeps concurrent hierarchy requests from interleaving.
@@ -2071,41 +1818,11 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
-    /// The plugin-side <see cref="pluginVerilog.Data.VerilogFile"/> for this
-    /// in-memory file (the item the editor's NavigatePanel update code
-    /// operates on). Null when the file is not registered in the plugin item
-    /// tree (no workspace root yet).
-    /// </summary>
-    private pluginVerilog.Data.VerilogFile? GetPluginVerilogFile()
-    {
-        string? relativePath = ProjectOwner?.GetProjectRelativePath(AbsolutePath);
-        if (string.IsNullOrEmpty(relativePath)) return null;
-        return ProjectOwner?.GetPluginItem(relativePath) as pluginVerilog.Data.VerilogFile;
-    }
-
-    /// <summary>
-    /// The plugin item for another file of the project, addressed by its
-    /// document URI. Used to walk the instance tree of the file an
-    /// instantiation is written in (which is not this file when the node being
-    /// opened is the instantiated module).
-    /// </summary>
-    private pluginVerilog.Data.VerilogFile? GetPluginFileForUri(string? uri)
-    {
-        if (string.IsNullOrEmpty(uri)) return null;
-        InMemoryProject? project = ProjectOwner;
-        if (project == null) return null;
-        if (project.FindFile(uri) is not InMemoryFile file) return null;
-        string? relativePath = project.GetProjectRelativePath(file.AbsolutePath);
-        if (string.IsNullOrEmpty(relativePath)) return null;
-        return project.GetPluginItem(relativePath) as pluginVerilog.Data.VerilogFile;
-    }
-
-    /// <summary>
-    /// Converts one NavigatePanel <see cref="CodeEditor2.Data.Item"/> (a
-    /// module / interface instance, an imported package, an include header
-    /// instance, ...) into a hierarchy node descriptor. Children are resolved
-    /// lazily on expansion (see <see cref="GetHierarchyChildren"/>), so only
-    /// the expandability is recorded here.
+    /// Converts one item tree node (a module / interface instance, an imported
+    /// package, an include header instance, ...) into a hierarchy node
+    /// descriptor. Children are resolved lazily on expansion (see
+    /// <see cref="GetHierarchyChildren"/>), so only the expandability is
+    /// recorded here.
     /// </summary>
     private HierarchyNodeDescriptor CreateDescriptor(CodeEditor2.Data.Item item)
     {
@@ -2500,18 +2217,6 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             sourceFile, _parsedDocument, index);
     }
 
-    /// <summary>
-    /// The plugin-side file for this document (parse result included), built on
-    /// demand. Exposed so requests that work on the plugin model directly (the
-    /// RTL Hierarchy node menu: simulation setup, node properties) can reach it
-    /// without going through the core adapters.
-    /// </summary>
-    internal pluginVerilog.Data.VerilogFile? GetPluginVerilogFilePublic()
-    {
-        EnsureBuilt();
-        if (_parsedDocument == null) return null;
-        return _verilogFile ??= CreateVerilogFile();
-    }
 
     /// <summary>
     /// Runs the editor's NavigatePanel update code on this file so its item tree
@@ -2861,20 +2566,10 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     private System.Threading.Tasks.Task<SystemVerilogCore.Verilog.ParsedDocument?> ParseSystemVerilog(string text)
     {
-        // create / reuse a plugin-side VerilogFile for this in-memory file
-        pluginVerilog.Data.VerilogFile verilogFile = _verilogFile ??= CreateVerilogFile();
-
-        // The file argument stays the plugin file: `include` resolution inside a
-        // module body goes through the project's item tree, whose nodes are the
-        // plugin items (`RegisterPluginItem` builds them). Passing this host
-        // leaves the include unresolved ("illegal file"), the simulation setup
-        // without the instantiated module, and an instance node without its
-        // position - measured, three tests.
-        //
-        // What is left is not the parse's file identity but the TREE: the
-        // declaring file's item has to be reachable from the project for a name
-        // lookup, and this host's item is not in `_pluginItems` under the key the
-        // include lookup derives. Removing `_pluginItems` therefore comes first.
+        // The file argument is this host: it holds the buffer, the parse result
+        // and the instance table, and the project's item tree is its own
+        // (RegisterItemTreeEntry), so the parser reaches all of it through the
+        // contracts. No plugin-side file is involved.
         return SystemVerilogCore.Parsing.ParseEngine.ParseSystemVerilogAsync(
             text, this, null, _codeDocument);
     }
@@ -3019,9 +2714,8 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // The tree is walked on the BASE file (by the caller when the chain is
         // resolved), while the document that gets parsed is THIS file (the
         // instantiated module's source).
-        pluginVerilog.Data.VerilogFile? basePluginFile = GetPluginFileForUri(parentUri);
-        pluginVerilog.Data.VerilogFile? pluginFile = GetPluginVerilogFile() ?? basePluginFile;
-        if (pluginFile == null || basePluginFile == null) return false;
+        InMemoryFile? baseFile = GetFileForUri(parentUri);
+        if (baseFile == null) return false;
 
         SystemVerilogCore.Verilog.ParsedDocument? parsed;
         try
@@ -3043,7 +2737,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             // walks is an editor item built from the plugin file, so the parse has
             // to register that file (see the note there).
             parsed = SystemVerilogCore.Parsing.ParseEngine.ParseInstanceAsync(
-                CodeDocumentText, pluginFile, moduleName, overrides, null,
+                CodeDocumentText, this, moduleName, overrides, null,
                 _codeDocument as SystemVerilogCore.Documents.IVerilogTextDocument)
                 .GetAwaiter().GetResult();
         }
@@ -3094,103 +2788,11 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // instance node clicked under another parent (e.g. moduleSample's
         // parameter-overridden instance under mod2.v, or the file's own base
         // entry) still resolved to nothing and the editor showed the plain,
-        // un-overridden declaration. Make sure every instance reachable from
-        // this file's item tree has a registered parse result, building it with
-        // the instance's own parameter overrides.
-        //
-        // The tree to walk is the BASE file's (the parent the path was resolved
-        // in): nested instances live under it, not under the instantiated
-        // module's own file.
-        EnsureInstanceTreeParsed(basePluginFile);
-
+        // un-overridden declaration. ParseEngine registers the instance's own
+        // key, and every node the tree materialises is parsed through
+        // ParseInstanceItem (which registers its key the same way), so walking
+        // the tree is no longer needed here.
         return true;
-    }
-
-    /// <summary>
-    /// Parses (with its parameter overrides) every instance under
-    /// <paramref name="root"/> that has no registered parse result yet, so
-    /// <c>InstanceTextFile.ParsedDocument</c> resolves for all of them.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// An instance's parse result is stored on the source file, keyed by
-    /// <c>ParsedDocument.KeyGenerator(source, instanceName, parameterOverrides)</c>.
-    /// The editor fills those entries through
-    /// <c>VerilogFile.AcceptParsedDocumentAsync</c>. A UI-less host only walks
-    /// the tree for the hierarchy view, so the entries stayed empty: clicking a
-    /// node then opened the source with its DECLARED parameters instead of the
-    /// overrides written at the instantiation.
-    /// </para>
-    /// <para>
-    /// Uses <see cref="EnsureInstanceParsed"/> (the editor's lazy per-instance
-    /// parse) and recurses into the children it just materialised, so nested
-    /// instances are covered too. Depth is bounded to keep a pathological
-    /// (recursive) instance chain from running away.
-    /// </para>
-    /// </remarks>
-    private void EnsureInstanceTreeParsed(CodeEditor2.Data.Item root, int depth = 0)
-    {
-        if (depth > 32) return;
-
-        foreach (CodeEditor2.Data.Item child in root.Items.GetSnapShot())
-        {
-            if (child is not SystemVerilogCore.Documents.IVerilogSourceFile verilogChild) continue;
-
-            EnsureInstanceParsed(verilogChild);
-            EnsureInstanceTreeParsed(child, depth + 1);
-        }
-    }
-
-    private pluginVerilog.Data.VerilogFile? _verilogFile;
-
-    /// <summary>
-    /// The plugin-side file this host parses instances with (the same object
-    /// <see cref="GetPluginVerilogFile"/> returns, created on demand when the file
-    /// was not registered in the item tree).
-    /// </summary>
-    internal pluginVerilog.Data.VerilogFile GetPluginVerilogFileForParse()
-    {
-        return _verilogFile ??= CreateVerilogFile();
-    }
-
-    private pluginVerilog.Data.VerilogFile CreateVerilogFile()
-    {
-        // Share the single plugin-side Project owned by the InMemoryProject.
-        // A per-file Project would give every file its own ProjectProperty and
-        // therefore its own DefinitionNameSpace / PackageNameSpace /
-        // UnitNameSpace, so modules declared in other files of the same
-        // workspace would never resolve ("unfound module").
-        CodeEditor2.Data.Project project = ProjectOwner?.PluginProject
-            ?? throw new InvalidOperationException(
-                "InMemoryFile must be created through InMemoryProject.AddOrUpdateFile");
-
-        // Prefer the plugin item registered in the shared item tree: the
-        // editor's NavigatePanel update code (VerilogCommon.Updater) reads the
-        // parse result from *that* item's ParsedDocument, so parsing a
-        // throw-away VerilogFile would leave the tree empty. Reusing the
-        // registered item keeps the parse result and the hierarchy in sync.
-        if (GetPluginVerilogFile() is pluginVerilog.Data.VerilogFile registered)
-        {
-            return registered;
-        }
-
-        // RelativePath must be the workspace-relative path, not the document
-        // URI: WordScanner.parseInclude derives the include target's
-        // same-folder path from the including file's RelativePath and compares
-        // it against the plugin item tree's RelativePath values. With a URI
-        // ("file:///d%3A/...") the same-folder lookup never matched and only
-        // the project-wide name fallback could resolve an include (which picks
-        // the wrong file when two folders hold the same header name).
-        string relativePath = ProjectOwner?.GetProjectRelativePath(AbsolutePath) ?? Id;
-
-        pluginVerilog.Data.VerilogFile file = new pluginVerilog.Data.VerilogFile()
-        {
-            Name = System.IO.Path.GetFileName(relativePath),
-            Project = project,
-            RelativePath = relativePath,
-        };
-        file.SystemVerilog = IsSystemVerilog;
-        return file;
     }
 
     /// <summary>

@@ -1213,7 +1213,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     SystemVerilogCore.Projects.IVerilogProject?
         SystemVerilogCore.Documents.IVerilogSourceFile.VerilogProject =>
-        ProjectOwner?.PluginProject;
+        ProjectOwner;
 
     string SystemVerilogCore.Documents.IVerilogSourceFile.Id => Id;
 
@@ -1260,7 +1260,17 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     void SystemVerilogCore.Documents.IVerilogSourceFile.PrepareVerilogTextDocument(string text)
     {
-        if (_codeDocument.GetText() != text) SetText(text);
+        // Refill the buffer only when the text differs. SetText also DISCARDS the
+        // parse result (a different text invalidates it), so calling it during a
+        // parse - which is exactly when this runs - would throw away the result
+        // being produced: the include inside the module body then failed to
+        // resolve and every later query saw a file with no parse.
+        if (_codeDocument.GetText() != text)
+        {
+            _codeDocument = new SystemVerilogCore.Documents.EditableTextDocument(text, _codeDocument.Version, this);
+            _document = null;
+            _cachedTokens = null;
+        }
     }
 
     /// <summary>

@@ -1072,6 +1072,31 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         new SystemVerilogCore.Parsing.VerilogParser(this, _codeDocument, parseMode);
 
     /// <summary>
+    /// A parser over this file AS one instance of
+    /// <paramref name="moduleName"/>, with the instantiation's overrides.
+    /// </summary>
+    /// <remarks>
+    /// Same reason as the plain factory: this host owns the buffer, so it can
+    /// drive the parse itself. The instance form is what makes the hierarchy
+    /// report the widths the instantiation actually produces.
+    /// </remarks>
+    SystemVerilogCore.Parsing.IVerilogDocumentParser?
+        SystemVerilogCore.Documents.IVerilogSourceFile.CreateVerilogInstanceDocumentParser(
+            string moduleName,
+            System.Collections.Generic.Dictionary<string, SystemVerilogCore.Verilog.Expressions.Expression>? parameterOverrides,
+            SystemVerilogCore.Parsing.VerilogParseMode parseMode,
+            System.Threading.CancellationToken? token)
+    {
+        if (string.IsNullOrEmpty(moduleName)) return null;
+        return new SystemVerilogCore.Parsing.VerilogParser(
+            this,
+            _codeDocument,
+            moduleName,
+            parameterOverrides ?? new System.Collections.Generic.Dictionary<string, SystemVerilogCore.Verilog.Expressions.Expression>(),
+            parseMode);
+    }
+
+    /// <summary>
     /// Takes the parse result a parser produced, the way the editor's
     /// <c>TextFile</c> does when it accepts one.
     /// </summary>

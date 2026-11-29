@@ -1145,22 +1145,6 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         }
     }
 
-    // ---- SystemVerilogCore.Documents.IVerilogSourceFile --------------------
-    //
-    // The values come from the plugin-side file, because that is where the
-    // parse result and the buffer live: the editor's Updater walks the item
-    // tree and reads *that* object's parse result, so the two must be the same
-    // store. Delegating here keeps this contract behaviourally identical to
-    // handing the plugin file over - it only moves the one place that names
-    // the editor type into this file instead of every call site.
-
-    /// <summary>
-    /// The plugin-side file this host parses with (the registered item when the
-    /// file is in the item tree, otherwise one created on demand).
-    /// </summary>
-    private SystemVerilogCore.Documents.IVerilogSourceFile ParseFile =>
-        _verilogFile ??= CreateVerilogFile();
-
     /// <summary>
     /// The instance's own parse result, from this host's own table.
     /// </summary>
@@ -1229,7 +1213,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     SystemVerilogCore.Projects.IVerilogProject?
         SystemVerilogCore.Documents.IVerilogSourceFile.VerilogProject =>
-        ParseFile.VerilogProject;
+        ProjectOwner?.PluginProject;
 
     string SystemVerilogCore.Documents.IVerilogSourceFile.Id => Id;
 
@@ -1259,19 +1243,44 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     SystemVerilogCore.Projects.IVerilogItemList?
         SystemVerilogCore.Documents.IVerilogSourceFile.ChildItems => null;
 
-    void SystemVerilogCore.Documents.IVerilogSourceFile.PrepareVerilogTextDocument(string text) =>
-        ParseFile.PrepareVerilogTextDocument(text);
+    /// <summary>
+    /// Replaces this file's buffer with one holding <paramref name="text"/>, so a
+    /// partial parse reads the text that was handed over rather than the text
+    /// this host happens to hold.
+    /// </summary>
+    void SystemVerilogCore.Documents.IVerilogSourceFile.PrepareVerilogTextDocument(string text)
+    {
+        if (_codeDocument.GetText() != text) SetText(text);
+    }
 
+    /// <summary>
+    /// A parser over this file, as the contract asks for it.
+    /// </summary>
+    /// <remarks>
+    /// Built here rather than forwarded: the parser only needs the source-file
+    /// contract and a document, both of which this object has, so a host that
+    /// owns its buffer can drive the parse itself.
+    /// </remarks>
     SystemVerilogCore.Parsing.IVerilogDocumentParser?
         SystemVerilogCore.Documents.IVerilogSourceFile.CreateVerilogDocumentParser(
             SystemVerilogCore.Parsing.VerilogParseMode parseMode,
             System.Threading.CancellationToken? token) =>
-        ParseFile.CreateVerilogDocumentParser(parseMode, token);
+        new SystemVerilogCore.Parsing.VerilogParser(this, _codeDocument, parseMode);
 
+    /// <summary>
+    /// Takes the parse result a parser produced, the way the editor's
+    /// <c>TextFile</c> does when it accepts one.
+    /// </summary>
     System.Threading.Tasks.Task
         SystemVerilogCore.Documents.IVerilogSourceFile.AcceptVerilogParsedDocumentAsync(
-            SystemVerilogCore.Parsing.IVerilogDocumentParser parser) =>
-        ParseFile.AcceptVerilogParsedDocumentAsync(parser);
+            SystemVerilogCore.Parsing.IVerilogDocumentParser parser)
+    {
+        if (parser?.ParsedDocument is SystemVerilogCore.Verilog.ParsedDocument parsed)
+        {
+            _parsedDocument = parsed;
+        }
+        return System.Threading.Tasks.Task.CompletedTask;
+    }
 
     string SystemVerilogCore.Documents.IVerilogDocumentFile.Id => Id;
     string SystemVerilogCore.Documents.IVerilogDocumentFile.RelativePath =>
@@ -2828,20 +2837,19 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // create / reuse a plugin-side VerilogFile for this in-memory file
         pluginVerilog.Data.VerilogFile verilogFile = _verilogFile ??= CreateVerilogFile();
 
-        // Parse through the UI-free engine, handing it THIS host's document.
+        // The file argument stays the plugin file: `include` resolution inside a
+        // module body goes through the project's item tree, whose nodes are the
+        // plugin items (`RegisterPluginItem` builds them). Passing this host
+        // leaves the include unresolved ("illegal file"), the simulation setup
+        // without the instantiated module, and an instance node without its
+        // position - measured, three tests.
         //
-        // The file argument is still the plugin file, and the remaining reason is
-        // narrow: `ModuleInstantiation.ParseAsync` records the instance it parsed
-        // under the file the CALLER parsed with, and the readers that resolve an
-        // instance by name look it up through the DECLARING file's item tree.
-        // Passing this host made three tests fail (an `include` inside a module
-        // body stopped resolving, the simulation setup missed the instantiated
-        // module, and the presentation metadata of an instance node lost its
-        // position). Those are the next step: the lookup has to move onto the
-        // contract before this argument can change.
+        // What is left is not the parse's file identity but the TREE: the
+        // declaring file's item has to be reachable from the project for a name
+        // lookup, and this host's item is not in `_pluginItems` under the key the
+        // include lookup derives. Removing `_pluginItems` therefore comes first.
         return SystemVerilogCore.Parsing.ParseEngine.ParseSystemVerilogAsync(
-            text, verilogFile, null,
-            _codeDocument as SystemVerilogCore.Documents.IVerilogTextDocument);
+            text, verilogFile, null, _codeDocument);
     }
 
     /// <summary>

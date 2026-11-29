@@ -247,10 +247,10 @@ public sealed partial class LspHandler
         }
         if (buildingBlockName == null) return null;
 
-        pluginVerilog.Data.SimulationSetup? setup;
+        SystemVerilogCore.Data.SimulationSetup? setup;
         try
         {
-            setup = pluginVerilog.Data.SimulationSetup.Create(file, buildingBlockName);
+            setup = SystemVerilogCore.Data.SimulationSetup.Create(file, buildingBlockName);
         }
         catch (Exception)
         {
@@ -264,10 +264,10 @@ public sealed partial class LspHandler
         sb.Append("top: ").Append(setup.TopName ?? buildingBlockName).Append('\n');
 
         System.Collections.Generic.List<string> files = new();
-        foreach (pluginVerilog.Data.IVerilogRelatedFile target in setup.GetAllFiles())
+        foreach (SystemVerilogCore.Documents.IVerilogSourceFile target in setup.GetAllFiles())
         {
-            string? path = pluginVerilog.Data.SimulationSetup.GetAbsolutePath(target)
-                ?? target.RelativePath;
+            string? path = SystemVerilogCore.Data.SimulationSetup.GetAbsolutePath(target)
+                ?? target.FileRelativePath;
             if (!string.IsNullOrEmpty(path)) files.Add(path);
         }
         sb.Append('\n').Append("files (").Append(files.Count).Append("):\n");

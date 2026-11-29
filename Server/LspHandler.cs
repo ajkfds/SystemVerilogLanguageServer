@@ -1386,32 +1386,13 @@ public sealed partial class LspHandler
 
         List<TokenInfo> tokens = file.GetTokens();
 
-        // sort by start offset, then build LSP relative encoding
-        tokens.Sort((a, b) => a.Start.CompareTo(b.Start));
-        ISystemVerilogCodeDocument doc = file.CodeDocument;
-        List<int> data = new();
-        int prevLine = 0;
-        int prevChar = 0;
-        foreach (TokenInfo t in tokens)
-        {
-            int startLine = doc.GetLineAt(t.Start);
-            int startChar = t.Start - doc.GetLineStartIndex(startLine);
-            int endLine = doc.GetLineAt(t.End);
-            // multi-line tokens are clamped to their first line (LSP limitation)
-            int endChar = (endLine == startLine) ? t.End - doc.GetLineStartIndex(endLine)
-                : doc.GetLineLength(startLine);
-            if (endChar <= startChar) continue;
-
-            int deltaLine = startLine - prevLine;
-            int deltaChar = (startLine == prevLine) ? startChar - prevChar : startChar;
-            data.Add(deltaLine);
-            data.Add(deltaChar);
-            data.Add(endChar - startChar);
-            data.Add((int)t.Type);
-            data.Add(0); // no modifiers
-            prevLine = startLine;
-            prevChar = startChar;
-        }
+        // A multi-line token (a /* ... */ block comment is ONE span in the
+        // parser) is split into one token per line: LSP tokens carry a length,
+        // not an end position, so a span crossing a line terminator cannot be
+        // expressed. Clamping it to its first line - what this used to do -
+        // left every following line uncoloured.
+        List<int> data = BuildSemanticTokenData(
+            tokens, file.CodeDocument, 0, int.MaxValue);
         Console.Error.WriteLine($"semanticTokens: {data.Count / 5} tokens for {uri}");
         return new SemanticTokens { Data = data };
     }

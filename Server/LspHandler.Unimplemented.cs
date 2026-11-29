@@ -465,35 +465,13 @@ public sealed partial class LspHandler
             rangeEndLine = re.TryGetProperty("line", out var el) ? el.GetInt32() : int.MaxValue;
         }
 
-        List<TokenInfo> tokens = file.GetTokens();
-        tokens.Sort((a, b) => a.Start.CompareTo(b.Start));
-        ISystemVerilogCodeDocument doc = file.CodeDocument;
-
-        List<int> data = new();
-        int prevLine = 0;
-        int prevChar = 0;
-        foreach (TokenInfo t in tokens)
+        // Same encoding as semanticTokens/full (multi-line tokens split per
+        // line), filtered to the requested lines.
+        return new SemanticTokens
         {
-            int startLine = doc.GetLineAt(t.Start);
-            if (startLine < rangeStartLine || startLine > rangeEndLine) continue;
-
-            int startChar = t.Start - doc.GetLineStartIndex(startLine);
-            int endLine = doc.GetLineAt(t.End);
-            int endChar = (endLine == startLine) ? t.End - doc.GetLineStartIndex(endLine)
-                : doc.GetLineLength(startLine);
-            if (endChar <= startChar) continue;
-
-            int deltaLine = startLine - prevLine;
-            int deltaChar = (startLine == prevLine) ? startChar - prevChar : startChar;
-            data.Add(deltaLine);
-            data.Add(deltaChar);
-            data.Add(endChar - startChar);
-            data.Add((int)t.Type);
-            data.Add(0);
-            prevLine = startLine;
-            prevChar = startChar;
-        }
-        return new SemanticTokens { Data = data };
+            Data = BuildSemanticTokenData(
+                file.GetTokens(), file.CodeDocument, rangeStartLine, rangeEndLine),
+        };
     }
 
     /// <summary>

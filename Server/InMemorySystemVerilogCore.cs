@@ -1240,8 +1240,18 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// No children: the language server derives the hierarchy from the parse
     /// results on demand rather than storing a mutable item tree.
     /// </summary>
+    /// <summary>
+    /// This file's children in the project's item tree.
+    /// </summary>
+    /// <remarks>
+    /// Not null any more: the tree is SystemVerilogCore's (<c>VerilogItem.Items</c>,
+    /// inherited), and the parser records a parsed instance there through
+    /// <see cref="SystemVerilogCore.Documents.IVerilogInstanceRecorder"/>.
+    /// Returning null used to be right when this host had no tree; now it would
+    /// silently drop that record.
+    /// </remarks>
     SystemVerilogCore.Projects.IVerilogItemList?
-        SystemVerilogCore.Documents.IVerilogSourceFile.ChildItems => null;
+        SystemVerilogCore.Documents.IVerilogSourceFile.ChildItems => Items;
 
     /// <summary>
     /// Replaces this file's buffer with one holding <paramref name="text"/>, so a
@@ -1306,8 +1316,13 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// correct answer, and the parser simply skips the write.
     /// </para>
     /// </summary>
+    /// <summary>
+    /// This file's children in the project's item tree (the same list
+    /// <see cref="SystemVerilogCore.Documents.IVerilogSourceFile.ChildItems"/>
+    /// answers with).
+    /// </summary>
     SystemVerilogCore.Projects.IVerilogItemList?
-        SystemVerilogCore.Projects.IVerilogItem.Items => null;
+        SystemVerilogCore.Projects.IVerilogItem.Items => Items;
 
     private InMemoryDocument? _document;
     private readonly List<InMemoryElement> _allElements = new();

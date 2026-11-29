@@ -1102,45 +1102,46 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         SystemVerilogCore.Verilog.IVerilogNameSpaceFile.ParsedResult => ParsedDocument;
 
     // ---- SystemVerilogCore.Documents.IVerilogSourceFileParseCache ----------
-    // Forwards to the plugin-side file: the parse result has to land where the
-    // editor's Updater reads it (see ParseFile).
+    // Kept here, not forwarded: the buffer and the parse result are this host's
+    // own state now (the tree is the project's), so the parse result belongs on
+    // this object - which is the file the engine was handed.
 
     void SystemVerilogCore.Documents.IVerilogSourceFileParseCache.SetVerilogParsedResult(
         SystemVerilogCore.Parsing.IParsedDocument parsedDocument)
     {
-        if (ParseFile is SystemVerilogCore.Documents.IVerilogSourceFileParseCache cache)
-        {
-            cache.SetVerilogParsedResult(parsedDocument);
-        }
+        _parsedDocument = parsedDocument as SystemVerilogCore.Verilog.ParsedDocument;
     }
 
     /// <summary>
-    /// Records an instance parse result.
+    /// Instance parse results, keyed by
+    /// <c>ParsedDocument.KeyGenerator</c> (module name + parameter overrides).
     ///
     /// <para>
-    /// The write goes to <see cref="ParseFile"/> (the plugin-side file), not to
-    /// this object. The READER is <c>InstanceTextFile.ParsedDocument</c>, which
-    /// asks the plugin source file it wraps for the result - so the entry has to
-    /// live in that file's table. Writing it here put it in a different table and
-    /// the parameter-overridden result was never found: an instance click showed
-    /// the declared parameter values (5 read as 8) and five hierarchy tests
-    /// failed.
+    /// Held here because the engine records the result on the file it parsed
+    /// with, and that file is this object. The readers - the port check that
+    /// resolves an instantiated module, and the hierarchy - ask this file for the
+    /// key. Guarded because a parse records from the parse thread while the
+    /// hierarchy / menu requests read from the message loop.
     /// </para>
     /// </summary>
+    private readonly Dictionary<string, SystemVerilogCore.Parsing.IParsedDocument>
+        instanceParsedDocuments = new(StringComparer.Ordinal);
+
     void SystemVerilogCore.Documents.IVerilogSourceFileInstanceCache.RegisterInstanceParsedDocument(
         string instanceKey, SystemVerilogCore.Parsing.IParsedDocument parsedDocument)
     {
-        if (ParseFile is SystemVerilogCore.Documents.IVerilogSourceFileInstanceCache cache)
+        if (string.IsNullOrEmpty(instanceKey) || parsedDocument == null) return;
+        lock (instanceParsedDocuments)
         {
-            cache.RegisterInstanceParsedDocument(instanceKey, parsedDocument);
+            instanceParsedDocuments[instanceKey] = parsedDocument;
         }
     }
 
     void SystemVerilogCore.Documents.IVerilogSourceFileInstanceCache.ClearInstanceParsedDocuments()
     {
-        if (ParseFile is SystemVerilogCore.Documents.IVerilogSourceFileInstanceCache cache)
+        lock (instanceParsedDocuments)
         {
-            cache.ClearInstanceParsedDocuments();
+            instanceParsedDocuments.Clear();
         }
     }
 
@@ -1160,20 +1161,33 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private SystemVerilogCore.Documents.IVerilogSourceFile ParseFile =>
         _verilogFile ??= CreateVerilogFile();
 
+    /// <summary>
+    /// The instance's own parse result, from this host's own table.
+    /// </summary>
+    /// <remarks>
+    /// Answered here rather than from the plugin file: the engine records the
+    /// result on the file it parsed with, which is this object, so this is where
+    /// the readers (the port check that resolves an instantiated module, the
+    /// hierarchy) look it up.
+    /// </remarks>
     SystemVerilogCore.Parsing.IParsedDocument?
-        SystemVerilogCore.Documents.IVerilogSourceFile.GetInstancedParsedDocument(string instanceKey) =>
-        ParseFile.GetInstancedParsedDocument(instanceKey);
+        SystemVerilogCore.Documents.IVerilogSourceFile.GetInstancedParsedDocument(string instanceKey)
+    {
+        if (string.IsNullOrEmpty(instanceKey)) return null;
+        lock (instanceParsedDocuments)
+        {
+            return instanceParsedDocuments.TryGetValue(instanceKey, out var parsed) ? parsed : null;
+        }
+    }
 
     SystemVerilogCore.Parsing.IParsedDocument?
-        SystemVerilogCore.Documents.IVerilogSourceFile.VerilogParsedResult =>
-        ParseFile.VerilogParsedResult;
+        SystemVerilogCore.Documents.IVerilogSourceFile.VerilogParsedResult => _parsedDocument;
 
     SystemVerilogCore.Documents.IVerilogTextDocument?
-        SystemVerilogCore.Documents.IVerilogSourceFile.VerilogTextDocument =>
-        ParseFile.VerilogTextDocument;
+        SystemVerilogCore.Documents.IVerilogSourceFile.VerilogTextDocument => _codeDocument;
 
     ulong SystemVerilogCore.Documents.IVerilogSourceFile.VerilogTextDocumentVersion =>
-        ParseFile.VerilogTextDocumentVersion;
+        _codeDocument.Version;
 
     SystemVerilogCore.Projects.IVerilogProjectSettings?
         SystemVerilogCore.Documents.IVerilogSourceFile.ProjectSettings =>

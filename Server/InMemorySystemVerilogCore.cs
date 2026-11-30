@@ -129,20 +129,6 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
 }
 
 /// <summary>
-/// Minimal UI-free <see cref="CodeEditor2.Data.Project"/> stub. The Project
-/// constructor is protected, so a derived class in this assembly calls it
-/// without running Project.CreateAsync (which needs the Avalonia dispatcher).
-/// One instance is shared by every file of an <see cref="InMemoryProject"/> so
-/// that all files register into / resolve from the same plugin name spaces
-/// (see <see cref="InMemoryProject.PluginProject"/>).
-/// </summary>
-internal sealed class ParserProjectStub : CodeEditor2.Data.Project
-{
-    [System.Diagnostics.CodeAnalysis.SetsRequiredMembers]
-    public ParserProjectStub() : base("lsp", System.IO.Path.GetTempPath(), "") { }
-}
-
-/// <summary>
 /// The language server's project: a <see cref="SystemVerilogCore.Data.VerilogItemProject"/>
 /// plus the file table this host parses from.
 ///
@@ -308,24 +294,6 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     private InMemoryItemTree? itemTree;
 
     /// <summary>
-    /// The single plugin-side <see cref="CodeEditor2.Data.Project"/> shared by
-    /// every file of this project.
-    ///
-    /// <para>
-    /// The plugin resolves cross-file symbols through
-    /// <c>ProjectProperty.DefinitionNameSpace</c> /
-    /// <c>PackageNameSpace</c> / <c>UnitNameSpace</c>, and
-    /// <c>VerilogFile.ProjectProperty</c> is looked up from
-    /// <c>Project.ProjectProperties["Verilog"]</c>. Giving each file its own
-    /// Project (and therefore its own ProjectProperty) means every file has a
-    /// private set of name spaces, so a module declared in another file of the
-    /// same workspace is never found ("unfound module"). Sharing one Project
-    /// makes all files register into / resolve from the same name spaces.
-    /// </para>
-    /// </summary>
-    internal CodeEditor2.Data.Project PluginProject { get; }
-
-    /// <summary>
     /// Absolute workspace root folders (reported by the client at initialize).
     /// Used to render workspace-relative paths in the hierarchy tree.
     /// </summary>
@@ -358,8 +326,11 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     internal void SetPluginRootPath(string rootPath)
     {
         if (string.IsNullOrEmpty(rootPath)) return;
-        if (string.Equals(PluginProject.RootPath, rootPath, StringComparison.OrdinalIgnoreCase)) return;
-        PluginProject.RootPath = rootPath;
+
+        // The settings resolve .rule.yaml paths against the workspace root, so a
+        // root change invalidates the scan (and the item tree is rebuilt by the
+        // caller).
+        if (!WorkspaceRoots.Contains(rootPath)) WorkspaceRoots.Add(rootPath);
     }
 
     /// <summary>
@@ -376,23 +347,9 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         Id = id;
         _owner = owner;
 
-        // register the plugin file types once (UI-free) so that
-        // pluginVerilog.Plugin.StaticID / ProjectProperty are available
-        if (CodeEditor2.Global.FileTypes.Count == 0)
-        {
-            new pluginVerilog.Plugin().Register();
-        }
-
-        PluginProject = new ParserProjectStub();
-        // Normally registered by Plugin.projectCreated (fired from
-        // Project.CreateAsync); the UI-free parse path bypasses it.
-        if (!PluginProject.ProjectProperties.ContainsKey(pluginVerilog.Plugin.StaticID))
-        {
-            PluginProject.ProjectProperties.Add(
-                pluginVerilog.Plugin.StaticID,
-                new pluginVerilog.ProjectProperty(
-                    PluginProject, new pluginVerilog.ProjectProperty.Setup()));
-        }
+        // No plugin registration: the parser settings are the UI-free
+        // VerilogProjectSettings (see IVerilogProject.Settings), which needs no
+        // file types and no plugin ProjectProperty.
     }
 
     public string Id { get; }

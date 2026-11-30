@@ -45,10 +45,9 @@
     <ProjectReference Include="..\SystemVerilogCore\SystemVerilogCore.csproj" />
   </ItemGroup>
 
-  <!-- Phase 10+: parser-backed symbols. The plugin's ParseEngine drives the
-       real Verilog parser without an Avalonia dispatcher. -->
-  <ItemGroup>
-    <ProjectReference Include="..\CodeEditor2VerilogPlugin\CodeEditor2VerilogPlugin\CodeEditor2VerilogPlugin.csproj" />
-  </ItemGroup>
+  <!-- No reference to CodeEditor2VerilogPlugin: the parser, the parse engine,
+       the settings, the snippet text and the menus all live in
+       SystemVerilogCore (the UI-free assembly), so this server does not pull
+       Avalonia / CodeEditor2 into its bundled publish. -->
 
 </Project>

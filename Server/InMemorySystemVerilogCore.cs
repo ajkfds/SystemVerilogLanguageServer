@@ -168,7 +168,7 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// handed out: the parse compares nothing on identity, but the name spaces
     /// inside are the cross-file symbol tables.
     /// </summary>
-    private InMemoryParserSettings? parserSettings;
+    private SystemVerilogCore.Verilog.VerilogProjectSettings? parserSettings;
 
     /// <summary>
     /// Snapshot of the registered files, used by the item-tree adapter.
@@ -202,28 +202,28 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     string SystemVerilogCore.Projects.IVerilogProject.Name => Name;
 
     /// <summary>
-    /// This project's parser settings, i.e. the "Verilog" project property of
-    /// the shared plugin project. Each workspace folder has its own, which is
-    /// the language-server equivalent of per-project settings in the editor.
+    /// This project's parser settings: the UI-free
+    /// <see cref="SystemVerilogCore.Verilog.VerilogProjectSettings"/>, one per
+    /// workspace folder. That is the language-server equivalent of the editor's
+    /// per-project property, and it is the same type the editor delegates to, so
+    /// both hosts parse with one implementation.
     /// </summary>
     SystemVerilogCore.Projects.IVerilogProjectSettings?
         SystemVerilogCore.Projects.IVerilogProject.Settings
     {
         get
         {
-            // Resolved by capability rather than by plugin id: this assembly
-            // must not assume which plugin owns the settings.
-            foreach (CodeEditor2.Data.ProjectProperty property in PluginProject.ProjectProperties.Values)
+            if (parserSettings != null) return parserSettings;
+
+            parserSettings = new SystemVerilogCore.Verilog.VerilogProjectSettings
             {
-                if (property is SystemVerilogCore.Verilog.IVerilogParserSettings settings)
-                {
-                    // Wrapped so the parser's instance-item hook returns null:
-                    // this host has no item tree, and the plugin's implementation
-                    // would try to build an editor item (see the wrapper).
-                    return parserSettings ??= new InMemoryParserSettings(settings);
-                }
-            }
-            return null;
+                ID = Name,
+                // The rule scan resolves .rule.yaml paths against the workspace
+                // root and keys them by project-relative path.
+                RootPathProvider = () => WorkspaceRoots.Count == 0 ? null : WorkspaceRoots[0],
+                RelativePathProvider = path => GetProjectRelativePath(path) ?? path,
+            };
+            return parserSettings;
         }
     }
 

@@ -323,6 +323,12 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// against the real workspace instead of the placeholder root the stub was
     /// created with (the workspace root is only known after <c>initialize</c>).
     /// </summary>
+    /// <remarks>
+    /// A root is also where the settings file (<c>.setup.yaml</c>) lives, so the
+    /// first root to be set is what the settings are read from. Later roots are
+    /// only recorded: a second workspace folder does not overwrite the settings
+    /// of the first.
+    /// </remarks>
     internal void SetPluginRootPath(string rootPath)
     {
         if (string.IsNullOrEmpty(rootPath)) return;
@@ -331,7 +337,36 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         // root change invalidates the scan (and the item tree is rebuilt by the
         // caller).
         if (!WorkspaceRoots.Contains(rootPath)) WorkspaceRoots.Add(rootPath);
+
+        // The settings file is read once, from the first root that becomes known.
+        // A flag rather than a WorkspaceRoots check: the caller adds the root
+        // before calling this, so the list is never empty here.
+        if (_setupLoaded) return;
+        _setupLoaded = true;
+
+        // The project's settings are the UI-free VerilogProjectSettings; read the
+        // workspace's .setup.yaml into them now that the root is known. A
+        // malformed file is reported and ignored (the defaults stay), never fatal.
+        SystemVerilogCore.Verilog.VerilogProjectSettings? settings =
+            ((SystemVerilogCore.Projects.IVerilogProject)this).Settings
+                as SystemVerilogCore.Verilog.VerilogProjectSettings;
+        if (settings == null) return;
+
+        settings.LoadSetupFile(rootPath, out string? errorMessage);
+        if (errorMessage != null)
+        {
+            // The parser's log sink is null in this host; report on stderr, which
+            // the extension shows in its output channel.
+            Console.Error.WriteLine(
+                $"setup: {SystemVerilogCore.Verilog.VerilogProjectSettings.SetupFileName}: {errorMessage}");
+        }
     }
+
+    /// <summary>
+    /// True once <c>.setup.yaml</c> was looked for, so a later root does not
+    /// overwrite the settings read from the first one.
+    /// </summary>
+    private bool _setupLoaded;
 
     /// <summary>
     /// The core that owns this project, used to forward data-layer change

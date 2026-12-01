@@ -533,9 +533,74 @@ public sealed partial class LspHandler
     private void HandleDidChangeWatchedFiles(JsonElement parameters, CancellationToken cancellationToken)
     {
         InMemoryProject project = _core.GetOrCreateProject("default");
+
+        // A settings file change is the one file change that alters the parse
+        // itself: re-read it before the rescan so files parsed afterwards already
+        // use the new values.
+        if (TouchesSetupFile(parameters))
+        {
+            ReloadSetupFiles();
+        }
+
         RescanWorkspaceFiles(project);
         // files appeared / disappeared: the tree must redraw
         PushHierarchyInvalidated("didChangeWatchedFiles");
+    }
+
+    /// <summary>
+    /// True when <paramref name="parameters"/> reports a change to a
+    /// <c>.setup.yaml</c> file.
+    /// </summary>
+    /// <remarks>
+    /// The client sends a list of changed URIs; only the settings file matters
+    /// here (the source files are handled by the rescan).
+    /// </remarks>
+    private static bool TouchesSetupFile(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("changes", out JsonElement changes)) return false;
+        if (changes.ValueKind != JsonValueKind.Array) return false;
+
+        foreach (JsonElement change in changes.EnumerateArray())
+        {
+            if (!change.TryGetProperty("uri", out JsonElement uriProperty)) continue;
+            string? uri = uriProperty.GetString();
+            if (string.IsNullOrEmpty(uri)) continue;
+
+            if (uri.EndsWith(
+                    SystemVerilogCore.Verilog.VerilogProjectSettings.SetupFileName,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Re-reads <c>.setup.yaml</c> for every project and re-parses the open
+    /// documents, so a settings change is visible without an explicit action.
+    /// </summary>
+    /// <remarks>
+    /// The settings decide severities, system task / function tables and the
+    /// annotation words, so a parse made with the old values is stale. Only open
+    /// documents are re-parsed here; the rest are re-parsed lazily when touched,
+    /// which is what the rescan relies on.
+    /// </remarks>
+    private void ReloadSetupFiles()
+    {
+        foreach (InMemoryProject project in _core.Projects)
+        {
+            project.ReloadSetupFile();
+        }
+
+        foreach (string uri in _openUris.ToArray())
+        {
+            InMemoryProject project = GetOrCreateProjectForUri(uri);
+            if (project.FindFile(uri) is not InMemoryFile file) continue;
+
+            file.Rebuild();
+            PushDiagnostics(project, uri);
+        }
     }
 
     /// <summary>workspace/didChangeConfiguration — settings changed. Not handled yet.</summary>

@@ -373,6 +373,32 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     private bool _setupLoaded;
 
     /// <summary>
+    /// Re-reads <c>.setup.yaml</c> from this project's root.
+    /// </summary>
+    /// <remarks>
+    /// Used when the file changes on disk: the settings decide severities and the
+    /// system task / function tables, so a parse made with the old values is
+    /// stale. The caller re-parses what it needs to.
+    /// </remarks>
+    internal void ReloadSetupFile()
+    {
+        SystemVerilogCore.Verilog.VerilogProjectSettings? settings =
+            ((SystemVerilogCore.Projects.IVerilogProject)this).Settings
+                as SystemVerilogCore.Verilog.VerilogProjectSettings;
+        if (settings == null) return;
+
+        string? root = WorkspaceRoots.Count == 0 ? null : WorkspaceRoots[0];
+        if (string.IsNullOrEmpty(root)) return;
+
+        settings.LoadSetupFile(root, out string? errorMessage);
+        if (errorMessage != null)
+        {
+            Console.Error.WriteLine(
+                $"setup: {SystemVerilogCore.Verilog.VerilogProjectSettings.SetupFileName}: {errorMessage}");
+        }
+    }
+
+    /// <summary>
     /// The core that owns this project, used to forward data-layer change
     /// notifications to the LSP host. Null when a project is built standalone
     /// (tests), in which case notifications are simply dropped.

@@ -203,7 +203,11 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
 
             parserSettings = new SystemVerilogCore.Verilog.VerilogProjectSettings
             {
-                ID = Name,
+                // The id is the settings' section key in .setup.yaml, so it must be
+                // the same for every workspace: a file written for one checkout has
+                // to load in the next. It is NOT the project name (that is a folder
+                // name, which differs per checkout).
+                ID = "Verilog",
                 // The rule scan resolves .rule.yaml paths against the workspace
                 // root and keys them by project-relative path.
                 RootPathProvider = () => WorkspaceRoots.Count == 0 ? null : WorkspaceRoots[0],

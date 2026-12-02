@@ -1765,15 +1765,10 @@ public sealed partial class LspHandler
 
             // The icon name mirrors the editor's NavigatePanel: a SystemVerilog
             // document, a Verilog document or a header, chosen by extension.
-            // The client maps it onto the plugin's own SVG assets.
-            string iconName = ext switch
-            {
-                ".sv" => "systemverilog-document",
-                ".svh" => "verilog-header-document",
-                ".v" => "verilog-document",
-                ".vh" => "verilog-header-document",
-                _ => "file",
-            };
+            // The client maps it onto the plugin's own SVG assets. The rule is
+            // shared with the instance nodes so a file and the instances it
+            // declares cannot end up with different glyphs.
+            string iconName = InMemoryFile.ResolveDocumentIconName(path);
 
             nodes.Add(new HierarchyNode
             {
@@ -1873,10 +1868,15 @@ public sealed partial class LspHandler
                 HasChildren = child.HasChildren,
                 // presentation metadata: the client only maps it onto the
                 // VS Code TreeItem (no derivation on the client side). The
-                // icon comes from the descriptor (module / interface / package
-                // / include header) so the tree distinguishes them, and the
-                // colour flags files with errors / warnings.
-                Icon = child.Icon ?? "module",
+                // icon comes from the descriptor: the document icon of the
+                // file declaring the instantiated block (the editor draws an
+                // instance with VerilogFileNode.GetIcon), or "package" /
+                // "header" for those node kinds. The colour flags files with
+                // errors / warnings.
+                // The descriptor always answers (ResolveTreeNodeIcon falls back
+                // to "file" for an unknown extension), so this default only
+                // guards against a future descriptor that omits the icon.
+                Icon = child.Icon ?? "file",
                 Badge = child.Badge,
                 IconColor = child.IconColor,
                 ContextValue = "rtlInstance",

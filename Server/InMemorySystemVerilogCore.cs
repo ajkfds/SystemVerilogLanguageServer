@@ -1644,16 +1644,50 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         };
     }
 
+    /// <summary>
+    /// The icon of a node, following the editor's NavigatePanel: an instance is
+    /// drawn with the <b>same</b> icon as the file that declares the
+    /// instantiated block.
+    ///
+    /// <para>
+    /// The editor does this explicitly - <c>VerilogModuleInstanceNode</c> and
+    /// <c>InterfaceInstanceNode</c> both call
+    /// <c>VerilogFileNode.GetIcon</c> on their source file, so a module
+    /// instance is a SystemVerilog / Verilog document icon, not a dedicated
+    /// "module" glyph. Only the include header and the imported package differ
+    /// (they stand for a header / package, and the editor draws those with
+    /// their own icons).
+    /// </para>
+    /// </summary>
     private static string ResolveTreeNodeIcon(IVerilogTreeNode node)
     {
-        // An interface instantiated through the module path still shows the
-        // interface icon: the node's kind is derived from the block it resolved.
         return node.Kind switch
         {
-            SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance => "interface",
             SystemVerilogCore.Tree.VerilogTreeNodeKind.ImportedPackage => "package",
             SystemVerilogCore.Tree.VerilogTreeNodeKind.Header => "header",
-            _ => "module",
+            // module instance / interface instance / file: the document icon of
+            // the file the node stands for (the instantiated block's source).
+            _ => ResolveDocumentIconName(node.RelativePath),
+        };
+    }
+
+    /// <summary>
+    /// The document icon name for a path, mirroring the editor's
+    /// <c>VerilogFileNode.GetIcon</c>: a SystemVerilog document, a Verilog
+    /// document or a header, chosen by extension. Shared with the folder /
+    /// file listing so an instance and the file that declares it cannot drift
+    /// apart.
+    /// </summary>
+    internal static string ResolveDocumentIconName(string? relativePath)
+    {
+        string ext = Path.GetExtension(relativePath ?? string.Empty).ToLowerInvariant();
+        return ext switch
+        {
+            ".sv" => "systemverilog-document",
+            ".svh" => "verilog-header-document",
+            ".v" => "verilog-document",
+            ".vh" => "verilog-header-document",
+            _ => "file",
         };
     }
 

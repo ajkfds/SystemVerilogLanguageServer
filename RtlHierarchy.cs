@@ -60,9 +60,17 @@ namespace SystemVerilogLanguageServer
         /// <summary>
         /// Stable icon name: "folder" (a workspace directory, the editor's
         /// FolderNode) / "project" (the workspace root when several folders are
-        /// open, the editor's ProjectNode) / "file" / "module" / "interface" /
-        /// "package" / "header" / "systemverilog-document" /
-        /// "verilog-document" / "verilog-header-document".
+        /// open, the editor's ProjectNode) / "file" / "package" / "header" /
+        /// "systemverilog-document" / "verilog-document" /
+        /// "verilog-header-document".
+        ///
+        /// <para>
+        /// A module / interface instance is NOT a separate glyph: the editor's
+        /// NavigatePanel draws an instance with the icon of the file that
+        /// declares the instantiated block (VerilogModuleInstanceNode and
+        /// InterfaceInstanceNode both call VerilogFileNode.GetIcon), so the
+        /// server reports the same document icon name here.
+        /// </para>
         ///
         /// <para>
         /// The client maps the name onto the plugin's own SVG assets (shipped
@@ -260,12 +268,15 @@ namespace SystemVerilogLanguageServer
         public string? DirPath { get; set; }
 
         /// <summary>
-        /// Stable icon name for the node, decided from the instantiated
-        /// building block kind (module / interface / package / include header).
-        /// For a directory the value is "folder" (the editor's FolderNode) and
-        /// for the workspace root when several folders are open it is
-        /// "project" (the editor's ProjectNode). The client maps it onto the
-        /// plugin's SVG assets.
+        /// Stable icon name for the node. An instance uses the DOCUMENT icon of
+        /// the file that declares the instantiated block (the editor's
+        /// NavigatePanel draws an instance with VerilogFileNode.GetIcon), so a
+        /// module instance and its declaring VerilogFile share one icon. Only
+        /// the imported package ("package") and the include header ("header")
+        /// differ. For a directory the value is "folder" (the editor's
+        /// FolderNode) and for the workspace root when several folders are open
+        /// it is "project" (the editor's ProjectNode). The client maps it onto
+        /// the plugin's SVG assets.
         /// </summary>
         public string? Icon { get; set; }
 

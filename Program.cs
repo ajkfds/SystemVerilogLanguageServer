@@ -103,6 +103,13 @@ internal static class Program
                     "(run with --write-hierarchy-menu-manifest)");
                 Environment.ExitCode = 1;
             }
+
+            // Without this return the process falls through to the LSP loop and
+            // blocks on stdin, so a caller that does not redirect stdin (an
+            // interactive terminal, a build step, the scripts under
+            // vscode-extension/scripts) hangs after the "[ok]" lines instead of
+            // exiting. Every other CLI branch below returns for the same reason.
+            return;
         }
 
         // Generates (or verifies) the TextMate grammar the extension uses to

@@ -229,19 +229,55 @@ internal static class Program
             cts.Cancel();
         };
 
+        // Serve every accepted connection CONCURRENTLY, one task each.
+        //
+        // Awaiting RunLoopAsync inline (the previous shape) served exactly one
+        // session at a time, so a connection that was accepted but then went
+        // quiet - typically the socket of an extension host that has already
+        // been replaced by "Developer: Reload Window" - starved every later
+        // one. The new client's TCP connect succeeded (the backlog accepted
+        // it) but its initialize was never read, so the extension reported
+        // "request timed out: initialize" and the RTL Hierarchy stayed empty
+        // with no server-side message at all.
+        //
+        // Each session owns its own InMemorySystemVerilogCore / LspHandler, so
+        // running them side by side is safe; a stale one simply ends when its
+        // socket closes.
+        List<Task> sessions = new();
         try
         {
-            // Accept repeatedly: "Developer: Reload Window" restarts the
-            // extension host, which reconnects to this same server. Each
-            // connection gets a fresh LSP session (the client re-initializes).
             while (!cts.IsCancellationRequested)
             {
-                using TcpClient tcp = await listener.AcceptTcpClientAsync(cts.Token);
+                TcpClient tcp = await listener.AcceptTcpClientAsync(cts.Token);
                 tcp.NoDelay = true;
                 Console.Error.WriteLine("LSP client connected");
-                using NetworkStream stream = tcp.GetStream();
-                await RunLoopAsync(stream, stream, cts.Token);
-                Console.Error.WriteLine("LSP client disconnected");
+                sessions.Add(Task.Run(async () =>
+                {
+                    try
+                    {
+                        using (tcp)
+                        using (NetworkStream stream = tcp.GetStream())
+                        {
+                            await RunLoopAsync(stream, stream, cts.Token);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // graceful shutdown
+                    }
+                    catch (Exception ex)
+                    {
+                        // One broken session must not take the listener down:
+                        // the extension reconnects after a Reload Window.
+                        Console.Error.WriteLine("LSP session failed: " + ex.Message);
+                    }
+                    finally
+                    {
+                        Console.Error.WriteLine("LSP client disconnected");
+                    }
+                }, cts.Token));
+                // Drop the finished ones so the list cannot grow unbounded.
+                sessions.RemoveAll(t => t.IsCompleted);
             }
         }
         catch (OperationCanceledException)
@@ -251,6 +287,10 @@ internal static class Program
         finally
         {
             listener.Stop();
+            // Sessions still running are reading their sockets; cancelling the
+            // token makes them return. Do not await them: a client that never
+            // closes its socket would keep the process alive after Ctrl+C.
+            cts.Cancel();
         }
     }
 

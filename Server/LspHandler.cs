@@ -106,6 +106,11 @@ public sealed partial class LspHandler
         _requestHandlers["rtl/toolMenu"] = HandleToolMenu;
         _requestHandlers["rtl/autoConnect"] = HandleAutoConnect;
         _requestHandlers["rtl/autoConnectApply"] = HandleAutoConnectApply;
+        // Server-described forms: the server owns the UI tree and the
+        // interaction model, the client only renders it (see LspHandler.Ui.cs).
+        _requestHandlers["rtl/ui/open"] = HandleUiOpen;
+        _requestHandlers["rtl/ui/event"] = HandleUiEvent;
+        _requestHandlers["rtl/ui/close"] = HandleUiClose;
         // RTL Hierarchy node menu. The rows live in the plugin's
         // CoreBridge.HierarchyMenuCatalog, so a new entry (or one registered by
         // another plugin) reaches VS Code without any client change: the

@@ -6,8 +6,8 @@ using System.Text.Json.Serialization;
 using System.Threading;
 using SystemVerilogCore;
 using SystemVerilogCore.AutoConnect;
-using SystemVerilogCore.Documents;
 using SystemVerilogCore.Diagnostics;
+using SystemVerilogCore.Documents;
 using SystemVerilogCore.Ui;
 
 namespace SystemVerilogLanguageServer.Server;
@@ -44,15 +44,23 @@ public sealed partial class LspHandler
     /// <summary>One open form.</summary>
     private sealed class UiSession
     {
-        public UiSession(string panelId, IUiController controller)
+        public UiSession(string panelId, IUiController controller, InMemoryFile? file = null)
         {
             PanelId = panelId;
             Controller = controller;
+            File = file;
         }
 
         public string PanelId { get; }
 
         public IUiController Controller { get; set; }
+
+        /// <summary>
+        /// The file the form edits. Needed to turn the controller's document
+        /// offsets into LSP line/character ranges: the controller is UI free and
+        /// only knows offsets, the client only knows positions.
+        /// </summary>
+        public InMemoryFile? File { get; }
     }
 
     /// <summary>
@@ -120,7 +128,7 @@ public sealed partial class LspHandler
             getIndent: _ => GetLineIndent(file, anchor));
 
         string panelId = "autoConnect:" + Guid.NewGuid().ToString("N");
-        _uiSessions[panelId] = new UiSession(panelId, controller);
+        _uiSessions[panelId] = new UiSession(panelId, controller, file);
 
         return new UiOpenResultDto
         {
@@ -230,8 +238,8 @@ public sealed partial class LspHandler
             // reusing the id). Tell the client to close it rather than leaving a
             // dead form on screen.
             UiEventResultDto stale = new();
-            stale.HostActions.Add(new HostAction { Kind = "closePanel" });
-            stale.HostActions.Add(new HostAction
+            stale.HostActions.Add(new UiWireAction { Kind = "closePanel" });
+            stale.HostActions.Add(new UiWireAction
             {
                 Kind = "showMessage",
                 Message = "the form is no longer valid; reopen it",
@@ -257,8 +265,54 @@ public sealed partial class LspHandler
         return new UiEventResultDto
         {
             Tree = result.Tree,
-            HostActions = result.HostActions,
+            HostActions = ToWireActions(result.HostActions, session.File),
         };
+    }
+
+    /// <summary>
+    /// Converts the controller's host actions into the wire form the client
+    /// applies.
+    ///
+    /// <para>
+    /// The controller is UI free, so an edit is a document offset pair
+    /// (<c>start</c> / <c>end</c>). The client applies edits through
+    /// <c>vscode.WorkspaceEdit</c>, which needs line/character positions. Passing
+    /// the offsets straight through left <c>edit.range</c> undefined, so the
+    /// replacement landed on an empty range at the top of the file and nothing
+    /// visible changed - the form looked like it ignored "accept".
+    /// </para>
+    /// </summary>
+    private static List<UiWireAction> ToWireActions(IReadOnlyList<HostAction> actions, InMemoryFile? file)
+    {
+        List<UiWireAction> wire = new(actions.Count);
+        foreach (HostAction action in actions)
+        {
+            UiWireAction converted = new()
+            {
+                Kind = action.Kind,
+                Message = action.Message,
+                Severity = action.Severity,
+                Uri = action.Uri,
+                Line = action.Line,
+                Character = action.Character,
+            };
+
+            if (action.Kind == "applyTextEdits" && action.Edits != null && file != null)
+            {
+                foreach (HostTextEdit edit in action.Edits)
+                {
+                    converted.Edits ??= new List<TextEdit>();
+                    converted.Edits.Add(new TextEdit
+                    {
+                        Range = ToLspRange(file, new SystemVerilogRange(edit.Start, edit.End - edit.Start)),
+                        NewText = edit.NewText,
+                    });
+                }
+            }
+
+            wire.Add(converted);
+        }
+        return wire;
     }
 
     /// <summary>
@@ -318,5 +372,35 @@ public sealed class UiEventResultDto
     [JsonPropertyName("tree")] public UiNode? Tree { get; set; }
 
     [JsonPropertyName("hostActions")]
-    public List<HostAction> HostActions { get; set; } = new();
+    public List<UiWireAction> HostActions { get; set; } = new();
+}
+
+/// <summary>
+/// One host action as the client receives it.
+///
+/// <para>
+/// This mirrors <see cref="HostAction"/> but carries LSP <see cref="TextEdit"/>s
+/// (line/character ranges) instead of document offsets, because that is what the
+/// client can apply. Keeping the two apart is what stops the UI-free contract
+/// from depending on LSP types.
+/// </para>
+/// </summary>
+public sealed class UiWireAction
+{
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+
+    /// <summary>Edits for <c>applyTextEdits</c>.</summary>
+    [JsonPropertyName("edits")] public List<TextEdit>? Edits { get; set; }
+
+    [JsonPropertyName("message")] public string? Message { get; set; }
+    [JsonPropertyName("severity")] public string? Severity { get; set; }
+
+    /// <summary>Document URI for <c>reveal</c>.</summary>
+    [JsonPropertyName("uri")] public string? Uri { get; set; }
+
+    /// <summary>Zero-based line for <c>reveal</c>.</summary>
+    [JsonPropertyName("line")] public int? Line { get; set; }
+
+    /// <summary>Zero-based character for <c>reveal</c>.</summary>
+    [JsonPropertyName("character")] public int? Character { get; set; }
 }

@@ -156,7 +156,26 @@ public static class LspServerHost
         options ??= new LspServerOptions();
 
         TcpListener listener = new(IPAddress.Loopback, port);
-        listener.Start();
+        try
+        {
+            listener.Start();
+        }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            // The port is taken - almost always by a previous debug session
+            // whose server is still running, or by a stale process from an
+            // earlier F5. Throwing here would end the C# session with a raw
+            // stack trace, and the extension would then quietly fall back to
+            // spawning the bundled server: the session looks alive but no C#
+            // breakpoint can bind, which is the hardest failure to diagnose.
+            // Say what happened and what to do instead.
+            options.WriteLog(
+                $"could not listen on 127.0.0.1:{port}: {ex.Message}");
+            options.WriteLog(
+                "another process (a previous debug session?) is using the port. " +
+                "Stop it, or launch with a different --port and set SVLSP_SERVER_PORT to the same value.");
+            throw;
+        }
         options.WriteLog($"listening for an LSP client on 127.0.0.1:{port}");
 
         using CancellationTokenSource cts = new();

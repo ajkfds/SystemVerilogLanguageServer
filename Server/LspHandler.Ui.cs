@@ -5,7 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using SystemVerilogCore;
-using SystemVerilogCore.AutoConnect;
+using SystemVerilogCore.Snippets.AutoConnect;
 using SystemVerilogCore.Diagnostics;
 using SystemVerilogCore.Documents;
 using SystemVerilogCore.Ui;
@@ -397,6 +397,15 @@ public sealed partial class LspHandler
                 }
             }
 
+            // A hierarchy selection is addressed by (base file, instance path
+            // chain) - the tree's own scheme - so it is passed through as-is.
+            // The server never sends a node index: a sibling inserted between
+            // two requests would point at a different node.
+            if (action.Kind == "selectHierarchyNode")
+            {
+                converted.InstancePathSegments = action.InstancePathSegments;
+            }
+
             wire.Add(converted);
         }
         return wire;
@@ -490,4 +499,12 @@ public sealed class UiWireAction
 
     /// <summary>Zero-based character for <c>reveal</c>.</summary>
     [JsonPropertyName("character")] public int? Character { get; set; }
+
+    /// <summary>
+    /// Instance path chain for <c>selectHierarchyNode</c>, relative to
+    /// <see cref="Uri"/>: the same pair <c>rtl/hierarchy</c> reports as
+    /// <c>parentUri</c> / <c>instancePathSegments</c>.
+    /// </summary>
+    [JsonPropertyName("instancePathSegments")]
+    public List<string>? InstancePathSegments { get; set; }
 }

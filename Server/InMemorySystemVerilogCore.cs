@@ -2346,14 +2346,14 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// instantiation at <paramref name="index"/> (one row per port with the
     /// signal the editor would connect). The decision of <b>which signal
     /// matches a port</b> lives in the UI-free
-    /// <see cref="SystemVerilogCore.AutoConnect.AutoConnectBuilder"/>; the host
+    /// <see cref="SystemVerilogCore.Snippets.AutoConnect.AutoConnectBuilder"/>; the host
     /// only renders the rows.
     /// </summary>
-    internal SystemVerilogCore.AutoConnect.AutoConnectModel? GetAutoConnectModel(int index)
+    internal SystemVerilogCore.Snippets.AutoConnect.AutoConnectModel? GetAutoConnectModel(int index)
     {
         EnsureBuilt();
         if (_parsedDocument == null) return null;
-        return SystemVerilogCore.AutoConnect.AutoConnectBuilder.Build(_parsedDocument, index);
+        return SystemVerilogCore.Snippets.AutoConnect.AutoConnectBuilder.Build(_parsedDocument, index);
     }
 
     /// <summary>
@@ -2368,7 +2368,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     {
         EnsureBuilt();
         if (_parsedDocument == null) return null;
-        return SystemVerilogCore.AutoConnect.AutoConnectBuilder.Apply(
+        return SystemVerilogCore.Snippets.AutoConnect.AutoConnectBuilder.Apply(
             _parsedDocument, index, selections, indent);
     }
 

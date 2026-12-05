@@ -485,25 +485,31 @@ public sealed partial class LspHandler
             ? q.GetString() ?? string.Empty
             : string.Empty;
 
-        InMemoryProject project = _core.GetOrCreateProject("default");
+        // Every project (one per workspace folder) contributes: the request is
+        // workspace/symbol, so the answer spans the whole workspace. A single
+        // shared project used to hold every folder's files, which is what made
+        // the name spaces overlap.
         List<WorkspaceSymbol> symbols = new();
-        foreach (ISystemVerilogFile file in project.Files)
+        foreach (InMemoryProject project in _core.Projects)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (file is not InMemoryFile mem) continue;
-
-            foreach (InMemoryElement e in mem.GetDeclarationElements())
+            foreach (ISystemVerilogFile file in project.Files)
             {
-                if (e.DefinitionRange is not { } range) continue;
-                if (query.Length > 0
-                    && e.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                cancellationToken.ThrowIfCancellationRequested();
+                if (file is not InMemoryFile mem) continue;
 
-                symbols.Add(new WorkspaceSymbol
+                foreach (InMemoryElement e in mem.GetDeclarationElements())
                 {
-                    Name = e.Name,
-                    Kind = ToSymbolKind(e.Kind),
-                    Location = ToLocation(mem, range),
-                });
+                    if (e.DefinitionRange is not { } range) continue;
+                    if (query.Length > 0
+                        && e.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                    symbols.Add(new WorkspaceSymbol
+                    {
+                        Name = e.Name,
+                        Kind = ToSymbolKind(e.Kind),
+                        Location = ToLocation(mem, range),
+                    });
+                }
             }
         }
         return symbols;
@@ -532,8 +538,6 @@ public sealed partial class LspHandler
     /// </summary>
     private void HandleDidChangeWatchedFiles(JsonElement parameters, CancellationToken cancellationToken)
     {
-        InMemoryProject project = _core.GetOrCreateProject("default");
-
         // A settings file change is the one file change that alters the parse
         // itself: re-read it before the rescan so files parsed afterwards already
         // use the new values.
@@ -542,7 +546,10 @@ public sealed partial class LspHandler
             ReloadSetupFiles();
         }
 
-        RescanWorkspaceFiles(project);
+        // Each workspace folder is its own project, so the rescan runs per
+        // project: a file is registered in the name space of the workspace it
+        // lives in, never in a shared one.
+        RescanAllWorkspaceProjects();
         // files appeared / disappeared: the tree must redraw
         PushHierarchyInvalidated("didChangeWatchedFiles");
     }

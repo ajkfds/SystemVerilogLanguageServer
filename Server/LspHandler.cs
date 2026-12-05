@@ -117,6 +117,13 @@ public sealed partial class LspHandler
         SystemVerilogCore.Snippets.ToolMenuBuilder.ContributedToolReason =
             (id, file, index, selectionStart, selectionEnd) =>
                 contribution.GetToolDisabledReason(id, file, index, selectionStart, selectionEnd);
+
+        // A host may also add a SNIPPET. It is asked only after the core's own
+        // switch, so a contributed name can never redefine a built-in tool.
+        SystemVerilogCore.Snippets.SnippetProvider.ContributedSnippetFactory =
+            (file, parsedDocument, index, name, argument, selectionStart, selectionEnd) =>
+                contribution.BuildSnippet(
+                    file, parsedDocument, index, name, argument, selectionStart, selectionEnd);
     }
 
     private void RegisterDefaultHandlers()
@@ -331,7 +338,7 @@ public sealed partial class LspHandler
         string? path = UriToAbsolutePath(uriOrPath);
         if (string.IsNullOrEmpty(path)) return;
 
-        string normalized = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string normalized = InMemorySystemVerilogCore.TrimRootPath(path);
         if (string.IsNullOrEmpty(normalized)) return;
 
         foreach (string existing in _workspaceRoots)
@@ -355,10 +362,15 @@ public sealed partial class LspHandler
         // One project per workspace folder: this is the language-server
         // equivalent of the editor's per-project Global.Projects, and it is what
         // makes `// @project <folder name>` work across a multi-root workspace.
+        //
+        // The project is keyed by ROOT, not by folder name: the name space of a
+        // project holds exactly the declarations of the files below its root, so
+        // two folders may declare the same module name without colliding, and a
+        // module of another folder is invisible here unless the instantiation
+        // names it with `// @project <folder name>`.
         foreach (string root in _workspaceRoots)
         {
-            InMemoryProject project = _core.GetOrCreateProject(ProjectNameForRoot(root));
-            if (!project.WorkspaceRoots.Contains(root)) project.WorkspaceRoots.Add(root);
+            InMemoryProject project = _core.GetOrCreateProjectForRoot(root);
             // The plugin project resolves relative paths against RootPath, which
             // it could not know when it was created (before initialize). Without
             // this the hierarchy file operations and the node menu's simulation
@@ -438,6 +450,38 @@ public sealed partial class LspHandler
     }
 
     /// <summary>
+    /// Rescans every open workspace folder, each into its own project.
+    /// </summary>
+    /// <remarks>
+    /// A rescan used to run against one shared project, which put the files of
+    /// every folder into one name space. Each folder is its own project now, so
+    /// the scan has to be per folder as well: a file is only ever registered in
+    /// the name space of the workspace it lives in.
+    /// </remarks>
+    private void RescanAllWorkspaceProjects()
+    {
+        if (_workspaceRoots.Count == 0)
+        {
+            // single file opened without a folder: adopt one first, then scan it.
+            // Any project that already holds a document can name the root, so
+            // every project is offered (not just a "default" one).
+            foreach (InMemoryProject known in _core.Projects)
+            {
+                EnsureWorkspaceRootFromKnownFiles(known);
+                if (_workspaceRoots.Count != 0) break;
+            }
+        }
+
+        foreach (string root in _workspaceRoots.ToArray())
+        {
+            InMemoryProject project = _core.GetOrCreateProjectForRoot(root);
+            project.SetPluginRootPath(root);
+            project.RebuildItemTree();
+            ScanWorkspaceFiles(project, CancellationToken.None);
+        }
+    }
+
+    /// <summary>
     /// Enumerates every SystemVerilog / Verilog file under the workspace roots
     /// and registers it in the in-memory project. Files that are currently
     /// open in the client are skipped: their buffered text is newer than the
@@ -454,7 +498,11 @@ public sealed partial class LspHandler
         var skippedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         { "obj", "bin", "publish", "node_modules", ".git", ".svn", ".hg" };
 
-        foreach (string root in _workspaceRoots)
+        // Only this project's own roots: each workspace folder is its own
+        // project, and a file must be registered in the name space of the
+        // workspace it lives in. Scanning every root into every project is what
+        // made a module of one workspace visible from another.
+        foreach (string root in project.WorkspaceRoots.ToArray())
         {
             if (!Directory.Exists(root)) continue;
             IEnumerable<string> files;
@@ -515,7 +563,7 @@ public sealed partial class LspHandler
     /// </summary>
     private void PruneDeletedWorkspaceFiles(InMemoryProject project)
     {
-        if (_workspaceRoots.Count == 0) return;
+        if (project.WorkspaceRoots.Count == 0) return;
 
         List<string> stale = new();
         foreach (ISystemVerilogFile f in project.Files)
@@ -524,7 +572,7 @@ public sealed partial class LspHandler
             string? path = file.AbsolutePath;
             if (string.IsNullOrEmpty(path)) continue;      // never came from disk
             if (_openUris.Contains(file.Id)) continue;     // open: keep the buffer
-            if (!IsUnderWorkspaceRoot(path)) continue;     // outside the workspace
+            if (!IsUnderProjectRoot(project, path)) continue;  // another workspace
             if (File.Exists(path)) continue;
 
             stale.Add(file.Id);
@@ -537,14 +585,19 @@ public sealed partial class LspHandler
     }
 
     /// <summary>
-    /// True when <paramref name="absolutePath"/> lives under one of the
-    /// workspace roots.
+    /// True when <paramref name="absolutePath"/> lives under one of
+    /// <paramref name="project"/>'s own roots.
     /// </summary>
-    private bool IsUnderWorkspaceRoot(string absolutePath)
+    /// <remarks>
+    /// Asked per project rather than over the whole workspace: a project's name
+    /// space only covers the folders it owns, so "is this file mine" has to be
+    /// answered with the same boundary.
+    /// </remarks>
+    private static bool IsUnderProjectRoot(InMemoryProject project, string absolutePath)
     {
-        foreach (string root in _workspaceRoots)
+        foreach (string root in project.WorkspaceRoots)
         {
-            string normalizedRoot = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            string normalizedRoot = InMemorySystemVerilogCore.TrimRootPath(root)
                                     + Path.DirectorySeparatorChar;
             if (absolutePath.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase)) return true;
         }
@@ -805,8 +858,11 @@ public sealed partial class LspHandler
     /// </summary>
     private void HandleDidChangeWorkspaceFolders(JsonElement parameters, CancellationToken cancellationToken)
     {
-        InMemoryProject project = _core.GetOrCreateProject("default");
-
+        // Each folder is its own project (one name space per workspace), so an
+        // added folder gets its own project and a removed one loses the root
+        // from its own project. Adding every folder to one shared project - as
+        // this used to - merged the name spaces, which made a module declared in
+        // one workspace resolve from another without `// @project`.
         if (parameters.TryGetProperty("event", out var eventElement)
             && eventElement.TryGetProperty("added", out var added)
             && added.ValueKind == JsonValueKind.Array)
@@ -816,9 +872,14 @@ public sealed partial class LspHandler
                 if (!folder.TryGetProperty("uri", out var uri)) continue;
                 string? path = UriToAbsolutePath(uri.GetString());
                 if (string.IsNullOrEmpty(path)) continue;
-                if (!_workspaceRoots.Contains(path)) _workspaceRoots.Add(path);
-                if (!project.WorkspaceRoots.Contains(path)) project.WorkspaceRoots.Add(path);
-                project.SetPluginRootPath(path);
+
+                string root = InMemorySystemVerilogCore.TrimRootPath(path);
+                if (!_workspaceRoots.Contains(root)) _workspaceRoots.Add(root);
+
+                InMemoryProject project = _core.GetOrCreateProjectForRoot(root);
+                project.SetPluginRootPath(root);
+                project.RebuildItemTree();
+                RescanWorkspaceFiles(project);
             }
         }
 
@@ -831,15 +892,19 @@ public sealed partial class LspHandler
                 if (!folder.TryGetProperty("uri", out var uri)) continue;
                 string? path = UriToAbsolutePath(uri.GetString());
                 if (string.IsNullOrEmpty(path)) continue;
-                _workspaceRoots.Remove(path);
-                project.WorkspaceRoots.Remove(path);
+
+                string root = InMemorySystemVerilogCore.TrimRootPath(path);
+                _workspaceRoots.RemoveAll(
+                    existing => string.Equals(
+                        InMemorySystemVerilogCore.TrimRootPath(existing), root,
+                        StringComparison.OrdinalIgnoreCase));
+
+                // The project goes with its root: its name space must stop
+                // answering for a workspace that is no longer open.
+                _core.RemoveProjectRoot(root);
             }
         }
 
-        // the relative path of every known file depends on the roots, so the
-        // item tree (used by `include resolution) must be re-keyed
-        project.RebuildItemTree();
-        RescanWorkspaceFiles(project);
         // the workspace layout changed: the tree must redraw
         PushHierarchyInvalidated("didChangeWorkspaceFolders");
     }
@@ -913,8 +978,8 @@ public sealed partial class LspHandler
         string? directory = Path.GetDirectoryName(absolutePath);
         if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory)) return;
 
-        directory = FindProjectRoot(directory);
-        _workspaceRoots.Add(directory);
+        directory = InMemorySystemVerilogCore.TrimRootPath(FindProjectRoot(directory));
+        if (!_workspaceRoots.Contains(directory)) _workspaceRoots.Add(directory);
         if (!project.WorkspaceRoots.Contains(directory)) project.WorkspaceRoots.Add(directory);
         project.SetPluginRootPath(directory);
 
@@ -955,7 +1020,7 @@ public sealed partial class LspHandler
             string? directory = Path.GetDirectoryName(path);
             if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory)) continue;
 
-            directory = FindProjectRoot(directory);
+            directory = InMemorySystemVerilogCore.TrimRootPath(FindProjectRoot(directory));
             if (!_workspaceRoots.Contains(directory)) _workspaceRoots.Add(directory);
             if (!project.WorkspaceRoots.Contains(directory)) project.WorkspaceRoots.Add(directory);
             project.SetPluginRootPath(directory);
@@ -1509,14 +1574,19 @@ public sealed partial class LspHandler
         }
         ExpandToken.Payload? token = ExpandToken.Decode(tokenText);
 
-        InMemoryProject project = _core.GetOrCreateProject("default");
-
         // explicit rescan request (the extension's refresh command). Keeps the
         // tree in sync with files added / removed on disk after initialize.
         if (parameters.TryGetProperty("rescan", out var rescanElement) && rescanElement.ValueKind == JsonValueKind.True)
         {
-            RescanWorkspaceFiles(project);
+            RescanAllWorkspaceProjects();
         }
+
+        // The project the node belongs to. Each workspace folder is its own
+        // project (its own name space), so a listing has to read the file table
+        // of THAT project; asking one shared "default" project used to answer
+        // for every folder, which is what made the workspaces share one name
+        // space.
+        InMemoryProject project = ResolveProjectForHierarchy(token);
 
         // Self-heal the top level: when the client never reported a workspace
         // root (single file opened, "File > Open File"), the scan at initialize
@@ -1603,7 +1673,11 @@ public sealed partial class LspHandler
         List<HierarchyNode> nodes = new();
         foreach (string root in roots)
         {
-            string trimmed = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string trimmed = InMemorySystemVerilogCore.TrimRootPath(root);
+            // The node names its project, so expanding it reads that project's
+            // own file table and name spaces (each workspace folder is its own
+            // project).
+            InMemoryProject owner = _core.FindProjectForPath(trimmed) ?? project;
             nodes.Add(new HierarchyNode
             {
                 Label = Path.GetFileName(trimmed),
@@ -1619,7 +1693,7 @@ public sealed partial class LspHandler
                 Tooltip = root,
                 FsPath = root,
                 DirPath = root,
-                ExpandToken = ExpandToken.ForFolder(root),
+                ExpandToken = ExpandToken.ForFolder(root, owner.Id),
             });
         }
         nodes.Sort((a, b) => string.Compare(a.Label, b.Label, StringComparison.OrdinalIgnoreCase));
@@ -1648,7 +1722,10 @@ public sealed partial class LspHandler
             List<HierarchyNode> roots = new();
             foreach (string root in project.WorkspaceRoots)
             {
-                string trimmed = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string trimmed = InMemorySystemVerilogCore.TrimRootPath(root);
+                // Each root node names its project so expanding it stays inside
+                // that project's name spaces.
+                InMemoryProject owner = _core.FindProjectForPath(trimmed) ?? project;
                 roots.Add(new HierarchyNode
                 {
                     Label = Path.GetFileName(trimmed),
@@ -1664,7 +1741,7 @@ public sealed partial class LspHandler
                     Tooltip = root,
                     FsPath = root,
                     DirPath = root,
-                    ExpandToken = ExpandToken.ForFolder(root),
+                    ExpandToken = ExpandToken.ForFolder(root, owner.Id),
                 });
             }
             roots.Sort((a, b) => string.Compare(a.Label, b.Label, StringComparison.OrdinalIgnoreCase));
@@ -1696,11 +1773,17 @@ public sealed partial class LspHandler
         string ext = Path.GetExtension(path);
         if (ext is not (".sv" or ".svh" or ".v" or ".vh")) return null;
 
+        // A file is loaded into the project that owns its folder, never into
+        // the one that happened to ask: a project's name space holds only the
+        // declarations below its own root, so registering a foreign file here
+        // would make its modules visible without `// @project`.
+        InMemoryProject owner = _core.FindProjectForPath(path) ?? project;
+
         try
         {
             string text = File.ReadAllText(path);
             bool isSystemVerilog = ext is ".sv" or ".svh";
-            InMemoryFile file = project.AddOrUpdateFile(uri, path, text, isSystemVerilog);
+            InMemoryFile file = owner.AddOrUpdateFile(uri, path, text, isSystemVerilog);
             file.ForceBuild();
             return file;
         }
@@ -1779,7 +1862,9 @@ public sealed partial class LspHandler
                 Tooltip = childFolderPath,
                 FsPath = sub,
                 DirPath = sub,
-                ExpandToken = ExpandToken.ForFolder(childFolderPath),
+                // The project travels with the node: a sub-folder's listing has
+                // to come from the same project (name space) as its parent.
+                ExpandToken = ExpandToken.ForFolder(childFolderPath, project.Id),
             });
         }
 
@@ -1946,6 +2031,11 @@ public sealed partial class LspHandler
                 Icon = child.Icon ?? "file",
                 Badge = child.Badge,
                 IconColor = child.IconColor,
+                // Semantic label colour: set for a node whose instantiation
+                // resolves into another project (`// @project <name>`). The
+                // client maps it onto its own theme colour, so no colour name
+                // crosses the wire.
+                LabelStyle = child.LabelStyle,
                 ContextValue = "rtlInstance",
                 Collapsible = child.HasChildren ? "collapsed" : "none",
                 Tooltip = string.IsNullOrEmpty(child.Detail)
@@ -2129,14 +2219,53 @@ public sealed partial class LspHandler
         InMemoryProject? owner = _core.FindProjectForPath(absolutePath);
         if (owner != null) return owner;
 
-        // Unknown file (untitled buffer / opened before a root was known):
-        // attach it to the first root's project so its parse result is still
-        // visible, matching the previous single-project behaviour.
-        if (_workspaceRoots.Count > 0)
+        // A file outside every workspace folder belongs to NO workspace. It
+        // must not be attached to one of them: a project's name space holds
+        // only the declarations below its own root, and putting a foreign file
+        // there would make its modules visible from that workspace without
+        // `// @project`. A rootless project keeps the parse result reachable
+        // (diagnostics, colours, definition) without joining a name space.
+        return _core.GetOrphanProject();
+    }
+
+    /// <summary>
+    /// The project a hierarchy node belongs to.
+    ///
+    /// <para>
+    /// A folder / file / instance node is answered from the project that owns
+    /// it, because a project's name spaces hold only the declarations of the
+    /// files below its own root. The token carries that project; a token
+    /// without one (an old client, or the workspace top level) falls back to
+    /// the first open root.
+    /// </para>
+    /// </summary>
+    private InMemoryProject ResolveProjectForHierarchy(ExpandToken.Payload? token)
+    {
+        // A file / instance token names the document, which is enough to find
+        // the owning project (the same rule every other request uses).
+        if (!string.IsNullOrEmpty(token?.Uri))
         {
-            string rootName = ProjectNameForRoot(_workspaceRoots[0]);
-            return _core.GetOrCreateProject(rootName);
+            string uri = NormalizeUri(token!.Uri!);
+            string? absolutePath = UriToAbsolutePath(uri);
+            InMemoryProject? owner = _core.FindProjectForPath(absolutePath);
+            if (owner != null) return owner;
         }
+
+        // A folder token names its project directly.
+        if (!string.IsNullOrEmpty(token?.ProjectId))
+        {
+            InMemoryProject? byId = _core.FindProjectByName(token!.ProjectId);
+            if (byId != null) return byId;
+        }
+
+        // A folder path that is an absolute root identifies its project too.
+        if (!string.IsNullOrEmpty(token?.FolderPath) && Path.IsPathRooted(token!.FolderPath!))
+        {
+            InMemoryProject? owner = _core.FindProjectForPath(token.FolderPath);
+            if (owner != null) return owner;
+        }
+
+        if (_workspaceRoots.Count > 0) return _core.GetOrCreateProjectForRoot(_workspaceRoots[0]);
         return _core.GetOrCreateProject("default");
     }
 
@@ -2160,17 +2289,6 @@ public sealed partial class LspHandler
             JsonValueKind.String => ulong.TryParse(version.GetString(), out ulong parsed) ? parsed : 0,
             _ => 0,
         };
-    }
-
-    /// <summary>
-    /// Project name for a workspace root: its last path segment, which is what
-    /// a <c>// @project &lt;name&gt;</c> annotation refers to.
-    /// </summary>
-    private static string ProjectNameForRoot(string root)
-    {
-        string trimmed = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        string name = Path.GetFileName(trimmed);
-        return string.IsNullOrEmpty(name) ? trimmed : name;
     }
 
     private static Location ToLocation(ISystemVerilogFile file, SystemVerilogRange range)

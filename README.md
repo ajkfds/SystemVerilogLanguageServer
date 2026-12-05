@@ -131,6 +131,28 @@ holding the DLLs, not that the code is broken.
   property defaults to the value that used to be hard-coded - a host that passes
   nothing gets the previous behaviour exactly.
 
+### One project per workspace folder
+
+Each workspace folder is its **own project**, and a project **is** a name space:
+
+- `InMemoryProject` is keyed by **workspace root** (`GetOrCreateProjectForRoot`),
+  never by folder name: two open folders can share a name (`a/rtl`, `b/rtl`),
+  and keying by name silently merged their name spaces.
+- Its `DefinitionNameSpace` / `PackageNameSpace` / `UnitNameSpace` hold only the
+  declarations of the files **below its own root**. Two workspaces may therefore
+  declare the same module name.
+- A declaration of another workspace is **not** visible. The instantiation has to
+  say `// @project <folder name>`; that resolves through
+  `IVerilogProject.ResolveProject` (`FindProjectByName`), and the parser then
+  looks the module up in the *target* project's name spaces. Without the
+  annotation the instantiation is reported as `unfound module`.
+- A file outside every workspace folder lands in a **rootless** project: it is
+  parsed and gets diagnostics, colours and definition, but it joins no name
+  space. It is never attached to a workspace project.
+- The hierarchy's folder nodes carry the project in their `expandToken`
+  (`ExpandToken.Payload.ProjectId`), so expanding a folder reads that project's
+  own file table.
+
 ## Hover output
 
 A hover shows the parser's own declaration label inside a fenced code block

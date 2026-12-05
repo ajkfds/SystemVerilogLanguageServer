@@ -81,6 +81,8 @@ public sealed partial class LspHandler
                 return OpenAutoConnect(parameters);
             case "messages":
                 return OpenMessages(parameters);
+            case "snippetForm":
+                return OpenSnippetForm(parameters);
             default:
                 return new UiOpenResultDto
                 {
@@ -136,6 +138,91 @@ public sealed partial class LspHandler
             Title = Title(controller.ModuleName, controller.InstanceName, "Auto Connect"),
             Tree = controller.Build(),
             Message = controller.Message,
+        };
+    }
+
+    /// <summary>
+    /// Opens a snippet's row form (currently "Fill Port Connections").
+    ///
+    /// <para>
+    /// Params: <c>{ "kind": "snippetForm", "snippet": "portConnectionCreate",
+    /// "textDocument": { "uri": ... }, "position": { line, character } }</c>.
+    /// </para>
+    ///
+    /// <para>
+    /// The form is described by <c>SnippetFormBuilder</c> in the UI-free core, so
+    /// the desktop editor and this host offer the same rows from one
+    /// implementation. Nothing about the interaction is decided here: the generic
+    /// <c>UiSelectionFormController</c> owns the keyboard model, exactly as it
+    /// does for auto-connect.
+    /// </para>
+    /// </summary>
+    private object? OpenSnippetForm(JsonElement parameters)
+    {
+        string snippet = StringOrNull(parameters, "snippet") ?? string.Empty;
+        if (string.IsNullOrEmpty(snippet))
+        {
+            return new UiOpenResultDto { Message = "no snippet given" };
+        }
+
+        if (!SystemVerilogCore.Snippets.SnippetFormBuilder.HasForm(snippet))
+        {
+            return new UiOpenResultDto { Message = "this snippet has no form: " + snippet };
+        }
+
+        if (!parameters.TryGetProperty("textDocument", out JsonElement td)
+            || !td.TryGetProperty("uri", out JsonElement uriProp))
+        {
+            return new UiOpenResultDto { Message = "no document given" };
+        }
+        string uri = NormalizeUri(uriProp.GetString() ?? string.Empty);
+
+        InMemoryProject project = GetOrCreateProjectForUri(uri);
+        InMemoryFile? file = TryLoadFileFromDisk(project, uri);
+        if (file == null)
+        {
+            return new UiOpenResultDto { Message = "the file is not known to the server" };
+        }
+
+        int index = ResolveIndex(file, parameters, "position");
+        int anchor = index;
+
+        SystemVerilogCore.Verilog.ParsedDocument? parsed = file.ParsedDocument;
+        if (parsed?.Root == null)
+        {
+            return new UiOpenResultDto { Message = "the file has not been parsed yet" };
+        }
+
+        SystemVerilogCore.Ui.UiSelectionForm? form =
+            SystemVerilogCore.Snippets.SnippetFormBuilder.Describe(parsed, anchor, snippet);
+        if (form == null)
+        {
+            return new UiOpenResultDto { Message = "the form could not be built" };
+        }
+
+        // The document can be edited while the panel is open, so the target is
+        // re-resolved on every apply: an offset that no longer lands on the same
+        // instantiation must not rewrite a different one.
+        SystemVerilogCore.Ui.UiSelectionFormController controller = new(
+            form,
+            () =>
+            {
+                InMemoryFile? current = project.FindFile(uri) as InMemoryFile;
+                SystemVerilogCore.Verilog.ParsedDocument? reparsed = current?.ParsedDocument;
+                if (reparsed == null) return -1;
+                if (!SystemVerilogCore.Snippets.SnippetBuilder.HasModuleInstantiationAt(reparsed, anchor)) return -1;
+                return anchor;
+            });
+
+        string panelId = "snippetForm:" + Guid.NewGuid().ToString("N");
+        _uiSessions[panelId] = new UiSession(panelId, controller, file);
+
+        return new UiOpenResultDto
+        {
+            PanelId = panelId,
+            Title = form.Title.Length == 0 ? "Snippet Form" : "Snippet Form: " + form.Title,
+            Tree = controller.Build(),
+            Message = form.EmptyMessage,
         };
     }
 

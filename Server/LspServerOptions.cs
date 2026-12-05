@@ -167,6 +167,33 @@ public interface IMenuContribution
         int index,
         int selectionStart,
         int selectionEnd);
+
+    /// <summary>
+    /// Builds a snippet the server does not define, or null when
+    /// <paramref name="name"/> is not the host's snippet.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This is how a host adds a snippet of its own: the server's
+    /// <c>rtl/snippet</c> asks here only after its built-in switch, so a host can
+    /// add a name but never redefine one of the editor's tools (the same rule
+    /// <see cref="Invoke"/> follows for menu rows).
+    /// </para>
+    /// <para>
+    /// A default implementation returning null keeps every existing
+    /// <see cref="IMenuContribution"/> implementation source-compatible, so a
+    /// host that adds no snippet needs no change.
+    /// </para>
+    /// </remarks>
+    SystemVerilogCore.Snippets.SnippetProvider.SnippetResult? BuildSnippet(
+        SystemVerilogCore.Documents.IVerilogSourceFile file,
+        SystemVerilogCore.Verilog.ParsedDocument parsedDocument,
+        int index,
+        string name,
+        string? argument,
+        int selectionStart,
+        int selectionEnd)
+        => null;
 }
 
 /// <summary>

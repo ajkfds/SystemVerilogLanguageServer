@@ -70,10 +70,16 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         {
             foreach (string root in project.WorkspaceRoots)
             {
-                string normalizedRoot = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string normalizedRoot = TrimRootPath(root);
                 if (normalizedRoot.Length <= bestLength) continue;
+
+                // The root itself belongs to the project too, not just what is
+                // below it: a hierarchy node for a workspace folder addresses
+                // the root, and asking "which project owns this folder" has to
+                // answer with the project whose root it is.
                 string prefix = normalizedRoot + Path.DirectorySeparatorChar;
-                if (absolutePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(absolutePath, normalizedRoot, StringComparison.OrdinalIgnoreCase)
+                    || absolutePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
                     best = project;
                     bestLength = normalizedRoot.Length;
@@ -88,9 +94,20 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// references. The name is the workspace folder's name (its last path
     /// segment), which is what a user writes in the annotation.
     /// </summary>
+    /// <remarks>
+    /// The id is checked first, so a caller that already holds a project id
+    /// (a hierarchy expand token) reaches exactly that project even when two
+    /// open folders happen to share a name. The name lookup is what the
+    /// annotation uses.
+    /// </remarks>
     internal InMemoryProject? FindProjectByName(string? name)
     {
         if (string.IsNullOrEmpty(name)) return null;
+
+        foreach (InMemoryProject project in _projects.Values)
+        {
+            if (string.Equals(project.Id, name, StringComparison.OrdinalIgnoreCase)) return project;
+        }
         foreach (InMemoryProject project in _projects.Values)
         {
             if (string.Equals(project.Name, name, StringComparison.OrdinalIgnoreCase)) return project;
@@ -98,12 +115,90 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         return null;
     }
 
+    /// <summary>
+    /// Returns the project that owns <paramref name="rootPath"/>, creating it
+    /// on first use.
+    ///
+    /// <para>
+    /// <b>One project per workspace folder.</b> A project IS the name space:
+    /// its <c>DefinitionNameSpace</c> / <c>PackageNameSpace</c> /
+    /// <c>UnitNameSpace</c> hold only the declarations of the files below its
+    /// own root. Two workspaces can therefore declare the same module name
+    /// without colliding, and a module of another workspace is <b>not</b>
+    /// visible here unless the instantiation says
+    /// <c>// @project &lt;folder name&gt;</c>.
+    /// </para>
+    ///
+    /// <para>
+    /// The dictionary key is the root path, not the folder name: two open
+    /// folders can share a name (<c>a/rtl</c> and <c>b/rtl</c>), and keying by
+    /// name would silently merge their name spaces - which is exactly the
+    /// cross-workspace leak this type has to prevent. A project that already
+    /// owns the root (a "default" project that adopted it from an opened file)
+    /// is reused rather than duplicated.
+    /// </para>
+    /// </summary>
+    internal InMemoryProject GetOrCreateProjectForRoot(string? rootPath)
+    {
+        if (string.IsNullOrEmpty(rootPath)) return GetOrCreateProject("default");
+
+        string normalized = TrimRootPath(rootPath);
+
+        foreach (InMemoryProject project in _projects.Values)
+        {
+            if (project.OwnsRoot(normalized)) return project;
+        }
+
+        // Deliberately no adoption of a rootless project. A rootless project
+        // holds the documents that live OUTSIDE every workspace folder (an
+        // untitled buffer, a file opened from another directory); letting the
+        // first root adopt it would put those files into that workspace's name
+        // space, which is exactly the cross-workspace leak this is preventing.
+        return _projects.GetOrAdd(normalized, id =>
+        {
+            InMemoryProject created = new(id, this);
+            created.WorkspaceRoots.Add(id);
+            return created;
+        });
+    }
+
+    /// <summary>
+    /// Drops a workspace root: the project that owned it disappears when it
+    /// has no other root.
+    /// </summary>
+    internal void RemoveProjectRoot(string? rootPath)
+    {
+        if (string.IsNullOrEmpty(rootPath)) return;
+
+        string normalized = TrimRootPath(rootPath);
+        foreach (InMemoryProject project in _projects.Values)
+        {
+            if (!project.OwnsRoot(normalized)) continue;
+
+            project.WorkspaceRoots.RemoveAll(
+                root => string.Equals(TrimRootPath(root), normalized, StringComparison.OrdinalIgnoreCase));
+
+            // A project with no root has no files and no name to resolve
+            // `// @project` by; keeping it would leave an empty name space that
+            // `FindProjectByName` could still answer with.
+            if (project.WorkspaceRoots.Count == 0) _projects.TryRemove(project.Id, out _);
+            return;
+        }
+    }
+
+    /// <summary>
+    /// A root path without its trailing separator, so two spellings of the
+    /// same folder compare equal.
+    /// </summary>
+    internal static string TrimRootPath(string rootPath) =>
+        rootPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
     internal InMemoryProject GetOrCreateProject(string projectId)
     {
-        // Projects are keyed by workspace folder name now, but existing callers
-        // (and the test suite) still ask for the historical single project id
-        // "default". Resolve that to the one project when there is exactly one,
-        // instead of creating a second, empty project next to it.
+        // Existing callers (and the test suite) still ask for the historical
+        // single project id "default". Resolve that to the one project when
+        // there is exactly one, instead of creating a second, empty project
+        // next to it.
         if (string.Equals(projectId, "default", StringComparison.Ordinal)
             && _projects.Count == 1)
         {
@@ -111,6 +206,28 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         }
         return _projects.GetOrAdd(projectId, id => new InMemoryProject(id, this));
     }
+
+    /// <summary>
+    /// The project that holds documents living OUTSIDE every workspace folder
+    /// (an untitled buffer, a file opened from another directory).
+    ///
+    /// <para>
+    /// A distinct, permanently rootless project rather than one of the
+    /// workspace projects: a project IS a name space, so putting a foreign file
+    /// into a workspace project would make its modules visible from that
+    /// workspace without <c>// @project</c> - exactly the cross-workspace leak
+    /// the per-project name spaces exist to prevent. Such a file is still
+    /// parsed, so diagnostics, colours and definition keep working.
+    /// </para>
+    /// </summary>
+    internal InMemoryProject GetOrphanProject() =>
+        _projects.GetOrAdd(OrphanProjectId, id => new InMemoryProject(id, this));
+
+    /// <summary>
+    /// Id of the project that owns documents outside every workspace folder.
+    /// Starts with <c>$</c> so it can never collide with a root path.
+    /// </summary>
+    private const string OrphanProjectId = "$no-workspace";
 
     /// <summary>All projects (one per workspace folder).</summary>
     internal IReadOnlyCollection<InMemoryProject> Projects =>
@@ -170,17 +287,75 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// multi-root workspace can reference modules across folders the same way
     /// the editor does. Falls back to the id when no root is known yet.
     /// </para>
+    ///
+    /// <para>
+    /// <b>It is also the name space's identity.</b> A name space belongs to
+    /// exactly one project, and this is the name a file records
+    /// (<see cref="SystemVerilogCore.Verilog.IVerilogNameSpaceFile.ProjectName"/>)
+    /// so a later lookup knows which project a declaration came from. It is
+    /// therefore derived from the ROOT, never from the id (which is the root
+    /// path when the project was created for a folder).
+    /// </para>
     /// </summary>
     internal string Name
     {
         get
         {
             if (WorkspaceRoots.Count == 0) return Id;
-            string root = WorkspaceRoots[0]
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string root = InMemorySystemVerilogCore.TrimRootPath(WorkspaceRoots[0]);
             string name = Path.GetFileName(root);
             return string.IsNullOrEmpty(name) ? Id : name;
         }
+    }
+
+    /// <summary>
+    /// The <c>// @project &lt;name&gt;</c> key of this project.
+    ///
+    /// <para>
+    /// The workspace folder's name, and nothing else: it is what a user types
+    /// in the annotation, and it is what a file records
+    /// (<see cref="SystemVerilogCore.Verilog.IVerilogNameSpaceFile.ProjectName"/>)
+    /// so the declaring project can be found again.
+    /// </para>
+    ///
+    /// <para>
+    /// <b>Not the id.</b> The id is the workspace root path (projects are keyed
+    /// by root so two open folders may share a name), and no annotation ever
+    /// spells a root path. It is also empty for a project with no root, which
+    /// has no name space to reference.
+    /// </para>
+    /// </summary>
+    internal string ProjectKey => WorkspaceRoots.Count == 0 ? string.Empty : Name;
+
+    /// <summary>
+    /// True when this project's name space covers <paramref name="rootPath"/>,
+    /// i.e. the files below it are registered here and nowhere else.
+    /// </summary>
+    /// <remarks>
+    /// The comparison ignores a trailing separator and case, so the two
+    /// spellings a client and the directory scan produce for the same folder
+    /// are one root (on a case-sensitive file system the roots still have to
+    /// match exactly, which is why the comparison is only case-insensitive
+    /// where the platform is).
+    /// </remarks>
+    internal bool OwnsRoot(string? rootPath)
+    {
+        if (string.IsNullOrEmpty(rootPath)) return false;
+
+        string normalized = InMemorySystemVerilogCore.TrimRootPath(rootPath);
+        StringComparison comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        foreach (string root in WorkspaceRoots)
+        {
+            if (string.Equals(
+                    InMemorySystemVerilogCore.TrimRootPath(root), normalized, comparison))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ---- SystemVerilogCore.Projects.IVerilogProject -------------------
@@ -220,10 +395,41 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// <summary>
     /// Resolves another workspace folder by name, for
     /// <c>// @project &lt;name&gt;</c>.
+    ///
+    /// <para>
+    /// <b>This is the only way a declaration of another workspace becomes
+    /// visible.</b> Each workspace folder is its own project with its own name
+    /// spaces, so a module defined in another folder is NOT found by the local
+    /// <c>DefinitionNameSpace</c> - the instantiation has to say
+    /// <c>// @project &lt;folder name&gt;</c>, and that name arrives here.
+    /// </para>
+    ///
+    /// <para>
+    /// A name that resolves to this very project answers null: the annotation
+    /// then changes nothing, which is what the caller expects (it falls back to
+    /// the local project). Answering with this project would make every
+    /// reference look like a cross-project one and record a bogus
+    /// <c>SourceProjectName</c>.
+    /// </para>
     /// </summary>
     SystemVerilogCore.Projects.IVerilogProject?
-        SystemVerilogCore.Projects.IVerilogProject.ResolveProject(string name) =>
-            _owner?.FindProjectByName(name);
+        SystemVerilogCore.Projects.IVerilogProject.ResolveProject(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return null;
+
+        // Naming THIS project is not a cross-project reference: the local name
+        // spaces already answer, and answering with the project itself would
+        // make every ordinary instantiation look like a cross-workspace one.
+        // Compared by name first because two open folders may share a name and
+        // the lookup below would then return whichever comes first.
+        if (string.Equals(Name, name, StringComparison.OrdinalIgnoreCase)) return null;
+        if (string.Equals(Id, name, StringComparison.Ordinal)) return null;
+
+        InMemoryProject? resolved = _owner?.FindProjectByName(name);
+        if (resolved == null) return null;
+        if (ReferenceEquals(resolved, this)) return null;
+        return resolved;
+    }
 
     /// <summary>
     /// The parser's informational log lines. This host has no log view, so
@@ -898,8 +1104,19 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
 
     string SystemVerilogCore.Verilog.IVerilogNameSpaceFile.Id => Id;
 
+    /// <summary>
+    /// The project's NAME (the workspace folder's name), which is the key
+    /// <c>// @project &lt;name&gt;</c> resolves by.
+    /// </summary>
+    /// <remarks>
+    /// Not the project id: the id is the workspace root path (the project is
+    /// keyed by root so two folders may share a name), and a file reference
+    /// records this value so a later lookup can find the declaring project
+    /// again. Handing out the path made every cross-project reference
+    /// unresolvable, because no annotation ever spells a root path.
+    /// </remarks>
     string SystemVerilogCore.Verilog.IVerilogNameSpaceFile.ProjectName =>
-        ProjectOwner?.Id ?? "";
+        ProjectOwner?.ProjectKey ?? "";
 
     string SystemVerilogCore.Verilog.IVerilogNameSpaceFile.FileRelativePath =>
         ProjectOwner?.GetProjectRelativePath(AbsolutePath) ?? Id;
@@ -1565,6 +1782,12 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             ParentUri = Id,
             HasChildren = HasTreeNodeChildren(node),
             Icon = ResolveTreeNodeIcon(node),
+            // A node whose instantiation resolves into ANOTHER project
+            // (`// @project <name>`) points at a module that is not part of this
+            // project's compile set. The desktop editor's NavigatePanel colours
+            // such a label red so the user can see the boundary at a glance, and
+            // the VS Code tree does the same from this semantic name.
+            LabelStyle = node.IsCrossProject ? HierarchyLabelStyle.CrossProject : null,
         };
 
         // Click-to-jump position: the declaration of the instantiated block in the

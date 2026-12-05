@@ -131,6 +131,29 @@ namespace SystemVerilogLanguageServer
         public string? Tooltip { get; set; }
 
         /// <summary>
+        /// Semantic emphasis for the node's <b>label text</b>, or null for the
+        /// normal foreground. See <see cref="HierarchyLabelStyle"/>.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// The value is a semantic token, not a colour: each host maps it onto its
+        /// own palette (the VS Code tree onto a theme colour, the desktop editor
+        /// onto an Avalonia brush). Passing a raw colour would break theme
+        /// following and put presentation data in the data layer, which is the
+        /// same rule the server-described forms follow
+        /// (<c>SystemVerilogCore.Ui.UiStyle</c>).
+        /// </para>
+        /// <para>
+        /// This is separate from <see cref="Badge"/> / <see cref="IconColor"/>:
+        /// those decorate the icon, while this colours the label, which is what
+        /// the editor's NavigatePanel does for a node that points into another
+        /// project.
+        /// </para>
+        /// </remarks>
+        [JsonPropertyName("labelStyle")]
+        public string? LabelStyle { get; set; }
+
+        /// <summary>
         /// Readable instance path ("u_mid.u_leaf") for "Copy Instance Path".
         /// Empty for folder / file nodes.
         /// </summary>
@@ -193,6 +216,27 @@ namespace SystemVerilogLanguageServer
         public const string Folder = "folder";
         public const string File = "file";
         public const string Instance = "instance";
+    }
+
+    /// <summary>
+    /// The semantic label colours a hierarchy node can ask for
+    /// (<see cref="HierarchyNode.LabelStyle"/>).
+    /// </summary>
+    /// <remarks>
+    /// Deliberately tiny and semantic. A host maps a name onto its own palette
+    /// (VS Code: a <c>ThemeColor</c> id; the desktop editor: a brush), so the
+    /// server never names a colour and both hosts follow the user's theme. Adding
+    /// a value here is a two-sided change, so it is not done casually.
+    /// </remarks>
+    internal static class HierarchyLabelStyle
+    {
+        /// <summary>
+        /// The node points into another project (<c>// @project &lt;name&gt;</c>),
+        /// i.e. the instantiated module is declared outside this project. Drawn
+        /// in the theme's error colour, the same way the desktop editor's
+        /// NavigatePanel marks these nodes.
+        /// </summary>
+        public const string CrossProject = "crossProject";
     }
 
     /// <summary>
@@ -293,6 +337,11 @@ namespace SystemVerilogLanguageServer
         /// in the editor's priority order error &gt; warning &gt; dirty.
         /// </summary>
         public string? Badge { get; set; }
+
+        /// <summary>
+        /// Semantic label colour (<see cref="HierarchyLabelStyle"/>), or null.
+        /// </summary>
+        public string? LabelStyle { get; set; }
 
         public List<HierarchyNodeDescriptor> Children { get; } = new();
     }

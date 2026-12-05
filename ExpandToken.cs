@@ -48,6 +48,20 @@ namespace SystemVerilogLanguageServer
             /// <summary>Workspace-relative folder path (Folder tokens).</summary>
             public string? FolderPath { get; init; }
 
+            /// <summary>
+            /// The project (workspace folder) the node belongs to (Folder
+            /// tokens).
+            ///
+            /// <para>
+            /// Each workspace folder is its own project, so expanding a folder
+            /// has to say WHICH project's file table and name spaces the
+            /// listing comes from. Without this the request had to guess, and a
+            /// multi-root workspace ended up reading one project's name spaces
+            /// for every root (see <c>HandleHierarchy</c>).
+            /// </para>
+            /// </summary>
+            public string? ProjectId { get; init; }
+
             /// <summary>File URI the node lives in (File / Instance tokens).</summary>
             public string? Uri { get; init; }
 
@@ -65,6 +79,7 @@ namespace SystemVerilogLanguageServer
         {
             [JsonPropertyName("k")] public string Kind { get; set; } = "w";
             [JsonPropertyName("f")] public string? FolderPath { get; set; }
+            [JsonPropertyName("j")] public string? ProjectId { get; set; }
             [JsonPropertyName("u")] public string? Uri { get; set; }
             [JsonPropertyName("p")] public List<string>? InstancePath { get; set; }
         }
@@ -77,9 +92,9 @@ namespace SystemVerilogLanguageServer
         /// <summary>Token for the workspace root (top level).</summary>
         public static string ForWorkspace() => Encode(new Payload { Kind = TokenKind.Workspace });
 
-        /// <summary>Token for a workspace folder.</summary>
-        public static string ForFolder(string folderPath) =>
-            Encode(new Payload { Kind = TokenKind.Folder, FolderPath = folderPath });
+        /// <summary>Token for a workspace folder of a project.</summary>
+        public static string ForFolder(string folderPath, string? projectId = null) =>
+            Encode(new Payload { Kind = TokenKind.Folder, FolderPath = folderPath, ProjectId = projectId });
 
         /// <summary>Token for a file (first instance level).</summary>
         public static string ForFile(string uri) =>
@@ -133,6 +148,7 @@ namespace SystemVerilogLanguageServer
             {
                 Kind = kind,
                 FolderPath = wire.FolderPath,
+                ProjectId = wire.ProjectId,
                 Uri = wire.Uri,
                 InstancePath = wire.InstancePath,
             };
@@ -150,6 +166,7 @@ namespace SystemVerilogLanguageServer
                     _ => "i",
                 },
                 FolderPath = payload.FolderPath,
+                ProjectId = payload.ProjectId,
                 Uri = payload.Uri,
                 InstancePath = payload.InstancePath is null ? null : new List<string>(payload.InstancePath),
             };

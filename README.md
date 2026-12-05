@@ -149,11 +149,27 @@ then runs this server's loop in-process.
 
 ## Tests
 
-There is **no test project in this repository** (the companion
-`SystemVerilogLanguageServer.Tests` project lives with the desktop editor). Use
-the built-in self test instead - it drives a synthetic session and prints the
-responses, and it is what the packaging script runs against the exact bytes that
-get shipped:
+`SystemVerilogLanguageServer.Tests` (repository root) is the suite:
+
+```
+dotnet test SystemVerilogLanguageServer.Tests/SystemVerilogLanguageServer.Tests.csproj
+```
+
+**291 tests pass** in a checkout without the desktop editor. It covers the LSP
+dispatcher, the in-memory core, the hierarchy and its menu, `rtl/ui/*`, snippets,
+the wrapper settings → catalog → wire path, the `package.json` / hover-grammar /
+badge-icon generators, and the debug launch pairing.
+
+A subset drives the **real parser through the desktop plugin**
+(`CodeEditor2VerilogPlugin`), which is a different repository. Those files are
+compiled only when that checkout is next to this one (`PluginVerilogAvailable`
+in the .csproj is detected from the project's existence, or set with
+`-p:PluginVerilogAvailable=true`). Without it they are excluded from the
+compilation, so the suite builds and runs on its own instead of failing with 31
+`CS0246` errors.
+
+The built-in self test is separate and is what the packaging script runs against
+the exact bytes that get shipped:
 
 ```
 dotnet SystemVerilogLanguageServerWrapper/bin/Debug/net10.0/SystemVerilogLanguageServerWrapper.dll --selftest

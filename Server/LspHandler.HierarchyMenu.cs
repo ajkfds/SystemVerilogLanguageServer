@@ -129,10 +129,39 @@ public sealed partial class LspHandler
         {
             Title = result.Title,
             Text = result.Text,
+            // A row that answers with a form (the Property row) tells the client
+            // WHICH form to open; the client then calls rtl/ui/open with that kind
+            // and the node description it already holds. Same mechanism as the
+            // auto-connect snippet, so the row needs no presentation of its own.
+            FormKind = result.FormKind,
+            Node = result.FormKind == null ? null : ToNodeDto(parameters, kind),
             ClipboardText = result.ClipboardText,
             Prompt = result.Prompt,
             Operation = ToOperationDto(result.Operation),
             Message = result.Message,
+        };
+    }
+
+    /// <summary>
+    /// Echoes the node description back to the client so it can pass it to
+    /// <c>rtl/ui/open</c> unchanged.
+    /// </summary>
+    /// <remarks>
+    /// The client already holds these values (it sent them), but echoing them
+    /// keeps the two requests describing the same node by construction: the form
+    /// is opened for exactly the node the menu was invoked on, not for whatever
+    /// happens to be selected by the time the user clicks the row.
+    /// </remarks>
+    private static HierarchyMenuNodeDto ToNodeDto(JsonElement parameters, string? kind)
+    {
+        return new HierarchyMenuNodeDto
+        {
+            NodeKind = kind,
+            Uri = ReadString(parameters, "uri"),
+            Label = ReadString(parameters, "label"),
+            InstancePath = ReadString(parameters, "instancePath"),
+            RelativePath = ReadString(parameters, "relativePath"),
+            FsPath = ReadString(parameters, "fsPath"),
         };
     }
 
@@ -383,8 +412,56 @@ public sealed class HierarchyMenuInvokeResultDto
     [System.Text.Json.Serialization.JsonPropertyName("operation")]
     public HierarchyMenuOperationDto? Operation { get; set; }
 
+    /// <summary>
+    /// The form the client should open instead of showing <see cref="Text"/>, or
+    /// null when the row answers with text.
+    /// </summary>
+    /// <remarks>
+    /// The value is a <c>rtl/ui/open</c> kind (<c>nodeProperty</c>), so the client
+    /// only has to forward it together with <see cref="Node"/> - it never
+    /// interprets what the form contains.
+    /// </remarks>
+    [System.Text.Json.Serialization.JsonPropertyName("formKind")]
+    public string? FormKind { get; set; }
+
+    /// <summary>
+    /// The node the row was run for, echoed back so the client can open the form
+    /// for exactly that node. Null when the row answers with text.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonPropertyName("node")]
+    public HierarchyMenuNodeDto? Node { get; set; }
+
     [System.Text.Json.Serialization.JsonPropertyName("message")]
     public string? Message { get; set; }
+}
+
+/// <summary>
+/// The node a node-menu row was invoked on, as the client sends it back when it
+/// opens the row's form.
+/// </summary>
+/// <remarks>
+/// The same fields <c>rtl/hierarchyMenu</c> is built from, so the form and the
+/// menu can never describe a different node.
+/// </remarks>
+public sealed class HierarchyMenuNodeDto
+{
+    [System.Text.Json.Serialization.JsonPropertyName("nodeKind")]
+    public string? NodeKind { get; set; }
+
+    [System.Text.Json.Serialization.JsonPropertyName("uri")]
+    public string? Uri { get; set; }
+
+    [System.Text.Json.Serialization.JsonPropertyName("label")]
+    public string? Label { get; set; }
+
+    [System.Text.Json.Serialization.JsonPropertyName("instancePath")]
+    public string? InstancePath { get; set; }
+
+    [System.Text.Json.Serialization.JsonPropertyName("relativePath")]
+    public string? RelativePath { get; set; }
+
+    [System.Text.Json.Serialization.JsonPropertyName("fsPath")]
+    public string? FsPath { get; set; }
 }
 
 /// <summary>

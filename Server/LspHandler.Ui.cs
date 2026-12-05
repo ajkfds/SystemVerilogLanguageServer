@@ -83,6 +83,8 @@ public sealed partial class LspHandler
                 return OpenMessages(parameters);
             case "snippetForm":
                 return OpenSnippetForm(parameters);
+            case SystemVerilogCore.Menus.NodePropertyFormBuilder.FormKind:
+                return OpenNodeProperty(parameters);
             default:
                 return new UiOpenResultDto
                 {
@@ -223,6 +225,80 @@ public sealed partial class LspHandler
             Title = form.Title.Length == 0 ? "Snippet Form" : "Snippet Form: " + form.Title,
             Tree = controller.Build(),
             Message = form.EmptyMessage,
+        };
+    }
+
+    /// <summary>
+    /// Opens the <b>Property</b> form for a hierarchy node.
+    ///
+    /// <para>
+    /// Params: <c>{ "kind": "nodeProperty", "nodeKind": "file" | "instance" | ...,
+    /// "uri": ..., "label": ..., "instancePath": ..., "relativePath": ...,
+    /// "fsPath": ... }</c> - the same node description the node menu itself was
+    /// built from, so the form describes exactly the node the user right-clicked.
+    /// </para>
+    ///
+    /// <para>
+    /// <b>Same mechanism as auto-connect.</b> The rows come from
+    /// <see cref="SystemVerilogCore.Menus.NodePropertyFormBuilder"/> (UI free), the
+    /// keyboard model and the wire shape come from
+    /// <see cref="UiSelectionFormController"/>, and the client renders the tree it
+    /// already knows how to render. Nothing about the interaction is decided here.
+    /// </para>
+    /// </summary>
+    private object? OpenNodeProperty(JsonElement parameters)
+    {
+        SystemVerilogCore.Menus.NavigateNodeMenuContext context =
+            BuildNodeMenuContext(parameters);
+        if (context.Kind == SystemVerilogCore.Menus.HierarchyMenuCatalog.AppliesTo.None)
+        {
+            return new UiOpenResultDto { Message = "no node kind given" };
+        }
+
+        SystemVerilogCore.Ui.UiSelectionForm form =
+            SystemVerilogCore.Menus.NodePropertyFormBuilder.Describe(
+                context, context.SimulationSetupText?.Invoke(context));
+
+        SystemVerilogCore.Ui.UiSelectionFormController controller = new(form);
+
+        string panelId = "nodeProperty:" + Guid.NewGuid().ToString("N");
+        _uiSessions[panelId] = new UiSession(panelId, controller);
+
+        return new UiOpenResultDto
+        {
+            PanelId = panelId,
+            Title = form.Title,
+            Tree = controller.Build(),
+            Message = form.EmptyMessage,
+        };
+    }
+
+    /// <summary>
+    /// Builds the node description both the node menu and the property form are
+    /// made from, so the two can never describe a different node.
+    /// </summary>
+    /// <remarks>
+    /// The file is resolved through the same <c>uri</c> the menu uses (the file the
+    /// node opens), which is what lets the form report the parse facts without the
+    /// client having to send them.
+    /// </remarks>
+    private SystemVerilogCore.Menus.NavigateNodeMenuContext BuildNodeMenuContext(
+        JsonElement parameters)
+    {
+        string? kind = StringOrNull(parameters, "nodeKind") ?? StringOrNull(parameters, "kind");
+        string? fsPath = StringOrNull(parameters, "fsPath");
+        string? relativePath = StringOrNull(parameters, "relativePath");
+
+        return new SystemVerilogCore.Menus.NavigateNodeMenuContext
+        {
+            Kind = SystemVerilogCore.Menus.NavigateNodeMenuContext.KindFromName(kind),
+            File = ResolveHierarchyMenuFile(parameters),
+            NodeLabel = StringOrNull(parameters, "label"),
+            InstancePath = StringOrNull(parameters, "instancePath"),
+            WorkspaceRelativePath = relativePath,
+            FsPath = fsPath,
+            DirPath = string.IsNullOrEmpty(fsPath) ? null : Path.GetDirectoryName(fsPath),
+            SimulationSetupText = BuildSimulationSetupText,
         };
     }
 

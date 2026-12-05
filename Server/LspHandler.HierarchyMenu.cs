@@ -80,6 +80,7 @@ public sealed partial class LspHandler
                 Reason = entry.Reason,
                 Group = entry.Group,
                 Icon = entry.VsCodeIcon,
+                ContributedByHost = entry.ContributedByHost,
             });
         }
         return dto;
@@ -337,6 +338,14 @@ public sealed class HierarchyMenuEntryDto
     /// </remarks>
     [System.Text.Json.Serialization.JsonPropertyName("icon")]
     public string? Icon { get; set; }
+
+    /// <summary>
+    /// <c>true</c> when the host that served this menu contributed the row (a
+    /// wrapper's settings file). The client must then ask that host to run it -
+    /// there is no built-in command for it.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonPropertyName("contributedByHost")]
+    public bool ContributedByHost { get; set; }
 }
 
 /// <summary>Result of <c>rtl/hierarchyMenuInvoke</c>.</summary>

@@ -1,0 +1,260 @@
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace SystemVerilogLanguageServer.Server;
+
+/// <summary>
+/// The LSP transports and the message loop, as a library entry point.
+///
+/// <para>
+/// <b>Why this was extracted.</b> The loop lived in <c>Program.cs</c>, so the
+/// only way to run a language server was to execute that one binary. A wrapper
+/// (<c>SystemVerilogLanguageServerWrapper</c>) has to start the <b>same</b> loop
+/// after installing its own configuration and menu rows; duplicating the loop
+/// would be a second server implementation that drifts. This type is the seam:
+/// it takes a stream pair (or a port) plus
+/// <see cref="LspServerOptions"/>, and nothing else changed.
+/// </para>
+///
+/// <para>
+/// The standalone executable still behaves exactly as before: it parses the
+/// same command line and calls these methods with default options.
+/// </para>
+/// </summary>
+public static class LspServerHost
+{
+    /// <summary>
+    /// Serves one LSP session over <paramref name="input"/> / <paramref name="output"/>
+    /// (stdin/stdout, or a socket's stream).
+    /// </summary>
+    /// <param name="input">Where requests are read from.</param>
+    /// <param name="output">Where responses and notifications are written.</param>
+    /// <param name="options">Server configuration. Null means "defaults".</param>
+    /// <param name="cancellationToken">Stops the loop.</param>
+    public static async Task RunLoopAsync(
+        Stream input,
+        Stream output,
+        LspServerOptions? options,
+        CancellationToken cancellationToken)
+    {
+        options ??= new LspServerOptions();
+
+        InMemorySystemVerilogCore core = new();
+        LspHandler handler = new(core) { Options = options };
+        // The host's own menu rows (a wrapper's settings) are installed before
+        // the first request can arrive, so the very first rtl/hierarchyMenu
+        // already lists them.
+        handler.InstallMenuContribution();
+        LspStreamReader reader = new(input);
+        LspStreamWriter writer = new(output);
+
+        // Server-initiated notifications (publishDiagnostics) are pushed
+        // synchronously while handling client messages, so the writer is
+        // only ever used from this single loop: no interleaving.
+        handler.NotificationSender = (msg) => writer.WriteMessageAsync(msg, cancellationToken).GetAwaiter().GetResult();
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                string? json = await reader.ReadMessageAsync(cancellationToken);
+                if (json == null)
+                {
+                    break;
+                }
+
+                LspMessage? message;
+                try
+                {
+                    message = JsonSerializer.Deserialize<LspMessage>(json);
+                }
+                catch (JsonException ex)
+                {
+                    await WriteErrorAsync(writer, null, -32700, $"Parse error: {ex.Message}", cancellationToken);
+                    continue;
+                }
+                if (message == null || message.Method == null) continue;
+
+                bool isRequest = message.Id != null;
+                try
+                {
+                    JsonElement parameters = message.Params is JsonElement p
+                        ? p
+                        : default;
+
+                    if (isRequest)
+                    {
+                        object? result = handler.TryHandleRequest(message.Method, parameters, cancellationToken, out var r)
+                            ? r
+                            : throw new InvalidOperationException($"Method not found: {message.Method}");
+                        await writer.WriteMessageAsync(new LspMessage
+                        {
+                            Id = message.Id,
+                            Result = result,
+                        }, cancellationToken);
+                    }
+                    else
+                    {
+                        if (!handler.TryHandleNotification(message.Method, parameters, cancellationToken))
+                        {
+                            // Unknown notification: ignore (LSP clients treat
+                            // this as a no-op).
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    // Log the full stack: the client only sees the message, and a
+                    // silent internal error (e.g. in initialize) leaves the whole
+                    // extension without a session (the tree view stays empty).
+                    options.WriteLog($"error handling {message.Method}: {ex}");
+                    if (isRequest)
+                    {
+                        await WriteErrorAsync(writer, message.Id, -32603, $"Internal error: {ex.Message}", cancellationToken);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // graceful shutdown
+        }
+    }
+
+    /// <summary>
+    /// Listens on the loopback interface and serves LSP sessions over TCP.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Used for debugging: the extension connects to the port instead of
+    /// spawning the server, so the C# debugger can launch this process directly
+    /// (F5 in RtlEditor2.code-workspace starts both the extension host and the
+    /// server).
+    /// </para>
+    /// <para>
+    /// Every accepted connection is served CONCURRENTLY, one task each.
+    /// Awaiting the loop inline (the earlier shape) served exactly one session
+    /// at a time, so a connection that was accepted but then went quiet -
+    /// typically the socket of an extension host that has already been replaced
+    /// by "Developer: Reload Window" - starved every later one. The new client's
+    /// TCP connect succeeded (the backlog accepted it) but its initialize was
+    /// never read, so the extension reported "request timed out: initialize" and
+    /// the RTL Hierarchy stayed empty with no server-side message at all.
+    /// </para>
+    /// </remarks>
+    public static async Task RunTcpServerAsync(int port, LspServerOptions? options = null)
+    {
+        options ??= new LspServerOptions();
+
+        TcpListener listener = new(IPAddress.Loopback, port);
+        listener.Start();
+        options.WriteLog($"listening for an LSP client on 127.0.0.1:{port}");
+
+        using CancellationTokenSource cts = new();
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+        };
+
+        List<Task> sessions = new();
+        try
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                TcpClient tcp = await listener.AcceptTcpClientAsync(cts.Token);
+                tcp.NoDelay = true;
+                options.WriteLog("LSP client connected");
+                sessions.Add(Task.Run(async () =>
+                {
+                    try
+                    {
+                        using (tcp)
+                        using (NetworkStream stream = tcp.GetStream())
+                        {
+                            await RunLoopAsync(stream, stream, options, cts.Token);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // graceful shutdown
+                    }
+                    catch (Exception ex)
+                    {
+                        // One broken session must not take the listener down:
+                        // the extension reconnects after a Reload Window.
+                        options.WriteLog("LSP session failed: " + ex.Message);
+                    }
+                    finally
+                    {
+                        options.WriteLog("LSP client disconnected");
+                    }
+                }, cts.Token));
+                // Drop the finished ones so the list cannot grow unbounded.
+                sessions.RemoveAll(t => t.IsCompleted);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // graceful shutdown
+        }
+        finally
+        {
+            listener.Stop();
+            // Sessions still running are reading their sockets; cancelling the
+            // token makes them return. Do not await them: a client that never
+            // closes its socket would keep the process alive after Ctrl+C.
+            cts.Cancel();
+        }
+    }
+
+    /// <summary>
+    /// Serves one LSP session over the process's stdin / stdout (the default
+    /// transport).
+    /// </summary>
+    public static async Task RunStdioAsync(LspServerOptions? options = null)
+    {
+        // The LSP server speaks JSON-RPC over stdin/stdout. We avoid the
+        // Console helper on purpose: the LSP client expects raw bytes, not
+        // the .NET console encoding-aware wrappers, and writing to Console
+        // can interleave with logging.
+        Stream input = Console.OpenStandardInput();
+        Stream output = Console.OpenStandardOutput();
+
+        using CancellationTokenSource cts = new();
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+        };
+
+        await RunLoopAsync(input, output, options, cts.Token);
+    }
+
+    private static async Task WriteErrorAsync(
+        LspStreamWriter writer,
+        object? id,
+        int code,
+        string message,
+        CancellationToken cancellationToken)
+    {
+        await writer.WriteMessageAsync(new LspMessage
+        {
+            Id = id,
+            Error = new LspError
+            {
+                Code = code,
+                Message = message,
+            },
+        }, cancellationToken);
+    }
+}

@@ -32,6 +32,19 @@ public sealed partial class LspHandler
     public Action<LspMessage>? NotificationSender { get; set; }
 
     /// <summary>
+    /// What the host configured about this session (see
+    /// <see cref="LspServerOptions"/>).
+    ///
+    /// <para>
+    /// Settable rather than a constructor argument so the existing
+    /// <c>new LspHandler(core)</c> call sites (the tests, the selftest) keep
+    /// working and get the defaults - which are the values the server
+    /// hard-coded before this property existed.
+    /// </para>
+    /// </summary>
+    public LspServerOptions Options { get; set; } = new LspServerOptions();
+
+    /// <summary>
     /// Workspace root folders reported by the client in <c>initialize</c>
     /// (absolute paths). Files with .sv/.svh/.v/.vh extensions under these
     /// roots are loaded from disk so that cross-file references resolve even
@@ -58,6 +71,52 @@ public sealed partial class LspHandler
         // VS Code tree stale until the user pressed refresh.
         _core.PresentationChangedNotification = reason => PushHierarchyInvalidated(reason);
         RegisterDefaultHandlers();
+    }
+
+    /// <summary>
+    /// Installs the host's menu contribution (a wrapper's own rows) into the
+    /// UI-free builders.
+    ///
+    /// <para>
+    /// <b>Why hooks instead of passing the contribution down.</b> The builders
+    /// live in SystemVerilogCore, which must not know the language server's
+    /// types. They expose delegates
+    /// (<c>NavigateNodeMenuBuilder.ContributedRowReason</c> /
+    /// <c>ContributedRowInvoker</c>, <c>ToolMenuBuilder.ContributedToolReason</c>)
+    /// for exactly this, and the host installs them once per session - the same
+    /// shape as <c>HoverContent.RegisterProvider</c>.
+    /// </para>
+    ///
+    /// <para>
+    /// Called from <c>LspServerHost.RunLoopAsync</c> once <see cref="Options"/>
+    /// is set. A handler used directly (the tests, the selftest) never calls it,
+    /// so the builders keep their default "no host can run contributed rows"
+    /// behaviour.
+    /// </para>
+    /// </summary>
+    internal void InstallMenuContribution()
+    {
+        IMenuContribution? contribution = Options.MenuContribution;
+        if (contribution == null) return;
+
+        SystemVerilogCore.Menus.NavigateNodeMenuBuilder.ContributedRowReason =
+            contribution.GetDisabledReason;
+
+        SystemVerilogCore.Menus.NavigateNodeMenuBuilder.ContributedRowInvoker =
+            (id, context, argument) =>
+            {
+                SystemVerilogCore.Menus.NavigateNodeMenuBuilder.InvokeResult? result =
+                    contribution.Invoke(id, context, argument);
+                if (result == null) return null;
+                // The interface returns the core's own result type, so no
+                // conversion is needed here; the null check is what keeps the
+                // built-in handling reachable for ids the host does not own.
+                return result;
+            };
+
+        SystemVerilogCore.Snippets.ToolMenuBuilder.ContributedToolReason =
+            (id, file, index, selectionStart, selectionEnd) =>
+                contribution.GetToolDisabledReason(id, file, index, selectionStart, selectionEnd);
     }
 
     private void RegisterDefaultHandlers()
@@ -223,7 +282,14 @@ public sealed partial class LspHandler
                 WorkspaceSymbolProvider = true,
                 ExecuteCommandProvider = new ExecuteCommandCapability(),
             },
-            ServerInfo = new ServerInfo { Name = "SystemVerilogLanguageServer", Version = "0.1.0" },
+            // A wrapper reports its own name/version so the client log says
+            // which binary actually answered; the standalone server keeps the
+            // defaults, which are the values that used to be literals here.
+            ServerInfo = new ServerInfo
+            {
+                Name = Options.ServerName,
+                Version = Options.ServerVersion,
+            },
         };
     }
 
@@ -326,14 +392,14 @@ public sealed partial class LspHandler
         {
             added.AddRange(ScanWorkspaceFiles(project, CancellationToken.None));
         }
-        if (added.Count <= MaxEagerParseFiles)
+        if (added.Count <= Options.MaxEagerParseFiles)
         {
             ParseFiles(added, CancellationToken.None);
             return;
         }
 
-        Console.Error.WriteLine(
-            $"workspace: {added.Count} files, parsing in background (eager threshold {MaxEagerParseFiles})");
+        Options.WriteLog(
+            $"workspace: {added.Count} files, parsing in background (eager threshold {Options.MaxEagerParseFiles})");
         Task.Run(() =>
         {
             try
@@ -347,13 +413,9 @@ public sealed partial class LspHandler
         });
     }
 
-    /// <summary>
-    /// Up to this many workspace files are parsed synchronously at initialize
-    /// (keeps cross-file resolution and diagnostics for normal projects). A
-    /// larger workspace is parsed in the background so the initialize handshake
-    /// stays fast.
-    /// </summary>
-    private const int MaxEagerParseFiles = 200;
+    // NOTE: the eager-parse threshold used to be a private const here. It is
+    // Options.MaxEagerParseFiles now (default 200, i.e. this same value), so a
+    // wrapper can tune it without editing the server.
 
     /// <summary>
     /// Re-reads the workspace roots from disk so the RTL hierarchy tree shows

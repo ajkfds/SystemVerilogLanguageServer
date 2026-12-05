@@ -51,5 +51,13 @@ namespace SystemVerilogLanguageServer
         /// </summary>
         [JsonPropertyName("desktopOnly")]
         public bool DesktopOnly { get; set; }
+
+        /// <summary>
+        /// <c>true</c> when the host that served this menu contributed the row
+        /// (a wrapper's settings file). The client must then ask that host to
+        /// run it - there is no built-in command for it.
+        /// </summary>
+        [JsonPropertyName("contributedByHost")]
+        public bool ContributedByHost { get; set; }
     }
 }

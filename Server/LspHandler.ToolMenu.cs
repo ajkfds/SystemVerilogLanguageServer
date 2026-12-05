@@ -63,6 +63,10 @@ public sealed partial class LspHandler
                 Enabled = entry.Enabled,
                 Reason = entry.Reason,
                 DesktopOnly = entry.DesktopOnly,
+                // The client must route a contributed id back to this host
+                // rather than to a built-in command: only the host that added
+                // the row can run it.
+                ContributedByHost = entry.ContributedByHost,
             });
         }
         return dto;

@@ -107,10 +107,12 @@ internal sealed class MessageListController : IUiController
             Kind = UiTextKind.Muted,
         });
 
+        // The file name is only worth the width when the list spans files.
+        bool showFileName = scope != "active";
         UiStack rows = new() { Id = "rows", Gap = 1 };
         for (int i = 0; i < ordered.Count; i++)
         {
-            rows.Children.Add(BuildRow(i, ordered[i]));
+            rows.Children.Add(BuildRow(i, ordered[i], showFileName));
         }
         root.Children.Add(rows);
         return root;
@@ -142,13 +144,32 @@ internal sealed class MessageListController : IUiController
         return row;
     }
 
-    private static UiNode BuildRow(int index, MessageListEntry entry)
+    /// <summary>
+    /// One message, as a <b>single</b> line of text:
+    /// <c>&lt;mark&gt;[&lt;line&gt;] &lt;message&gt;</c>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The pane used to lay the mark, the location and the text out as three
+    /// columns (a horizontal row), which in the narrow Messages sidebar pushed
+    /// the message itself out of view and wrapped the location in the middle of
+    /// it. One line per message is what the desktop editor's MessageView shows,
+    /// and it stays readable at any pane width.
+    /// </para>
+    /// <para>
+    /// The line number is bracketed so it is distinguishable from the message
+    /// text at a glance; the file name is only added when the pane is showing the
+    /// whole workspace (in the "current file" scope every line has the same
+    /// file, so repeating it only costs width).
+    /// </para>
+    /// </remarks>
+    private static UiNode BuildRow(int index, MessageListEntry entry, bool showFileName)
     {
         UiStack row = new()
         {
             Id = RowPrefix + index,
-            Horizontal = true,
-            Gap = 8,
+            // A single column: the parts are one line of text, not columns.
+            Horizontal = false,
             OnClick = RowPrefix + index,
             Tooltip = entry.Uri,
         };
@@ -156,22 +177,28 @@ internal sealed class MessageListController : IUiController
         row.Children.Add(new UiText
         {
             Id = "sev:" + index,
-            Text = SeverityGlyph(entry.Severity),
+            Text = BuildLine(entry, showFileName),
             Kind = SeverityTextKind(entry.Severity),
         });
-        row.Children.Add(new UiText
-        {
-            Id = "loc:" + index,
-            Text = entry.FileName + ":" + (entry.Line + 1).ToString(CultureInfo.InvariantCulture),
-            Kind = UiTextKind.Muted,
-        });
-        row.Children.Add(new UiText
-        {
-            Id = "text:" + index,
-            Text = entry.Code == null ? entry.Message : entry.Message + " [" + entry.Code + "]",
-            Kind = UiTextKind.Normal,
-        });
         return row;
+    }
+
+    /// <summary>
+    /// The row's text: <c>●[12] message</c>, or
+    /// <c>●[top.sv:12] message</c> when the file has to be named.
+    /// </summary>
+    internal static string BuildLine(MessageListEntry entry, bool showFileName)
+    {
+        string line = (entry.Line + 1).ToString(CultureInfo.InvariantCulture);
+        string location = showFileName && entry.FileName.Length > 0
+            ? entry.FileName + ":" + line
+            : line;
+
+        string message = entry.Code == null
+            ? entry.Message
+            : entry.Message + " [" + entry.Code + "]";
+
+        return SeverityGlyph(entry.Severity) + "[" + location + "] " + message;
     }
 
     private static string BuildCounts(List<MessageListEntry> entries)

@@ -1506,6 +1506,15 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // InMemoryFile used to provide this implicitly (AddOrUpdateFile created
         // one on every update), but the entry is now reused so that per-document
         // state - SelectedInstance - survives an edit.
+        //
+        // _parsedDocument is deliberately NOT cleared here. Nulling it opened a
+        // window in which every reader (the hierarchy listing's
+        // HasHierarchyChildren, a name-space lookup through
+        // RegisterNameSpace) saw "this file has no parse result" and dropped the
+        // node - the reported "saving makes the child node disappear and then
+        // come back". The stale result describes the previous text, which is a
+        // far better answer than none, and the caller re-parses immediately
+        // (Rebuild / RebuildAsSelectedInstance) under the same lock.
         lock (_buildLock)
         {
             _allElements.Clear();
@@ -1513,7 +1522,6 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             _buildingBlocks.Clear();
             _members.Clear();
             lock (_diagnosticsLock) { _diagnostics.Clear(); }
-            _parsedDocument = null;
             _document = null;
             _built = false;
             _cachedTokens = null;
@@ -1552,24 +1560,65 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// <summary>
     /// Discards the current parse result and parses the current text again.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>The re-parse must never publish "no parse result".</b> An earlier
+    /// version cleared the tables and the parse result first and only then
+    /// parsed, which left a window in which any concurrent reader saw a file
+    /// with no parse result:
+    /// </para>
+    /// <list type="bullet">
+    /// <item>the hierarchy listing asks <see cref="HasHierarchyChildren"/>, which
+    /// then answers "no children" and the RTL Hierarchy drops the node;</item>
+    /// <item>a definition lookup through the project's name spaces
+    /// (<see cref="SystemVerilogCore.Verilog.RegisterNameSpace{T}"/> →
+    /// <c>FindRootNamedElement</c>) answers "not declared", so an instantiation
+    /// of this file's module - including a <c>// @project</c> one - resolves to
+    /// nothing and its node is skipped.</item>
+    /// </list>
+    /// <para>
+    /// That is exactly the reported "saving the file makes the child node
+    /// disappear and then come back": the save re-parses, the client redraws the
+    /// tree in that window, and the next redraw (after the parse landed) shows
+    /// the node again.
+    /// </para>
+    /// <para>
+    /// The whole clear + parse therefore runs under <c>_buildLock</c> (so the
+    /// lock-taking readers - <see cref="EnsureBuilt"/> and everything that goes
+    /// through it - wait for the new result instead of observing the empty
+    /// state), and the previous result is kept until the new one replaces it, so
+    /// a reader that does not take the lock sees a slightly stale answer rather
+    /// than no answer at all.
+    /// </para>
+    /// </remarks>
     internal void Rebuild()
     {
         if (_manualSymbols) return;
+
         // Same lock as EnsureBuilt: a background workspace parse and a didChange
         // rebuild must not interleave (one could clear the lists while the other
-        // is still filling them).
+        // is still filling them). Monitor is reentrant, so the EnsureBuilt call
+        // below may take it again on this thread.
         lock (_buildLock)
         {
+            if (_manualSymbols) return;
+
+            // Deliberately NOT clearing _parsedDocument: the old result stays
+            // readable until BuildSymbols assigns the new one, so no reader can
+            // observe "this file has no parse result".
             _allElements.Clear();
             _byName.Clear();
             _buildingBlocks.Clear();
             _members.Clear();
             lock (_diagnosticsLock) { _diagnostics.Clear(); }
-            _parsedDocument = null;
             _document = null;
             _built = false;
+            _cachedTokens = null;
+
+            // Parse while still holding the lock: releasing it here would let
+            // another thread observe the half-rebuilt state above.
+            EnsureBuilt();
         }
-        EnsureBuilt();
     }
 
     // ------------------------------------------------------------------

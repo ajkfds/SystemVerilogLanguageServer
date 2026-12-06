@@ -279,31 +279,121 @@ public sealed partial class LspHandler
         }
         if (setup == null) return null;
 
+        // One SECTION per project. The setup is one compile, but each project
+        // has its own root, its own include paths and its own unresolved names,
+        // and a simulator runs them as separate compiles linked together - so a
+        // single merged list (which is what this used to print) mixed absolute
+        // paths from different roots into one block and could not be split again.
         System.Text.StringBuilder sb = new();
-        // The setup is one compile spanning every project it reaches, so report
-        // the tops of ALL of them - a referenced project entered through two
-        // different modules has two, and printing only the first hid the second.
-        System.Collections.Generic.List<string> tops = new();
-        CollectTopLines(setup, setup, tops);
-        if (tops.Count == 0) tops.Add(setup.TopName);
+        foreach (SystemVerilogCore.Data.SimulationSetup perProject in OrderSetups(setup))
+        {
+            AppendProjectSection(sb, perProject, ReferenceEquals(perProject, setup));
+        }
+        return sb.ToString();
+    }
 
-        sb.Append("top: ").Append(string.Join(", ", tops)).Append('\n');
+    /// <summary>
+    /// The setups of the whole compile, the root first and then depth first
+    /// through <see cref="SystemVerilogCore.Data.SimulationSetup.ExternalProjectReferences"/>.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="SystemVerilogCore.Data.SimulationSetup.ProjectSetups"/> is the
+    /// complete set but a dictionary (no order), and it also holds projects that
+    /// are only reached through a package / class reference rather than an
+    /// instantiation. Walking the edges gives the readable order; anything the
+    /// walk did not reach is appended, so nothing is dropped.
+    /// </remarks>
+    private static System.Collections.Generic.List<SystemVerilogCore.Data.SimulationSetup> OrderSetups(
+        SystemVerilogCore.Data.SimulationSetup root)
+    {
+        System.Collections.Generic.List<SystemVerilogCore.Data.SimulationSetup> ordered = new();
+        CollectOrdered(root, ordered);
 
+        foreach (SystemVerilogCore.Data.SimulationSetup candidate in root.ProjectSetups.Values)
+        {
+            if (!ordered.Contains(candidate)) ordered.Add(candidate);
+        }
+        return ordered;
+    }
+
+    private static void CollectOrdered(
+        SystemVerilogCore.Data.SimulationSetup setup,
+        System.Collections.Generic.List<SystemVerilogCore.Data.SimulationSetup> ordered)
+    {
+        if (ordered.Contains(setup)) return;
+        ordered.Add(setup);
+
+        foreach (SystemVerilogCore.Data.SimulationSetup.ExternalProjectReference reference
+                 in setup.ExternalProjectReferences)
+        {
+            if (reference.Setup == null) continue;
+            CollectOrdered(reference.Setup, ordered);
+        }
+    }
+
+    /// <summary>
+    /// Appends one project's block: its root, its tops, its own files, its own
+    /// include paths and its own unresolved names.
+    /// </summary>
+    /// <param name="isRoot">
+    /// The project the row was invoked on. It is marked, so a user reading a
+    /// two-project answer can tell which half is the one they clicked.
+    /// </param>
+    private static void AppendProjectSection(
+        System.Text.StringBuilder sb,
+        SystemVerilogCore.Data.SimulationSetup setup,
+        bool isRoot)
+    {
+        string projectName = setup.Project?.Name ?? "(unknown project)";
+        sb.Append("=== ").Append(projectName).Append(isRoot ? " (root)" : string.Empty)
+          .Append(" ===\n");
+
+        // The project's own directory. Each project is a separate workspace
+        // folder, so the roots differ - which is why one merged list could not
+        // say where a path came from.
+        string? projectRoot = setup.Project?.GetAbsolutePath(string.Empty);
+        if (!string.IsNullOrEmpty(projectRoot))
+        {
+            sb.Append("root: ").Append(projectRoot).Append('\n');
+        }
+
+        // Every entry point of THIS project, with the path it was entered at.
+        if (setup.EntryPoints.Count == 0)
+        {
+            sb.Append("top: (none - reached only through a package / class)\n");
+        }
+        else
+        {
+            sb.Append("top: ");
+            for (int i = 0; i < setup.EntryPoints.Count; i++)
+            {
+                SystemVerilogCore.Data.SimulationSetup.EntryPoint entry = setup.EntryPoints[i];
+                if (i > 0) sb.Append("\n     ");
+                sb.Append(entry.TopName);
+                if (!string.IsNullOrEmpty(entry.InstancePath)
+                    && !string.Equals(entry.InstancePath, entry.TopName, StringComparison.Ordinal))
+                {
+                    sb.Append(" (").Append(entry.InstancePath).Append(')');
+                }
+            }
+            sb.Append('\n');
+        }
+
+        // This project's own files: what its compile is given.
         System.Collections.Generic.List<string> files = new();
-        foreach (SystemVerilogCore.Documents.IVerilogSourceFile target in setup.GetAllFiles())
+        foreach (SystemVerilogCore.Documents.IVerilogSourceFile target in setup.Files)
         {
             string? path = SystemVerilogCore.Data.SimulationSetup.GetAbsolutePath(target)
                 ?? target.FileRelativePath;
-            if (!string.IsNullOrEmpty(path)) files.Add(path);
+            if (!string.IsNullOrEmpty(path) && !files.Contains(path)) files.Add(path);
         }
         sb.Append('\n').Append("files (").Append(files.Count).Append("):\n");
         foreach (string path in files) sb.Append("  ").Append(path).Append('\n');
 
-        System.Collections.Generic.List<string> includePaths = setup.GetAllIncludePaths();
-        if (includePaths.Count > 0)
+        if (setup.IncludePaths.Count > 0)
         {
-            sb.Append('\n').Append("include paths (").Append(includePaths.Count).Append("):\n");
-            foreach (string path in includePaths) sb.Append("  ").Append(path).Append('\n');
+            sb.Append('\n').Append("include paths (").Append(setup.IncludePaths.Count).Append("):\n");
+            foreach (string path in setup.IncludePaths) sb.Append("  ").Append(path).Append('\n');
         }
 
         if (setup.UnfoundModules.Count > 0)
@@ -312,59 +402,7 @@ public sealed partial class LspHandler
             foreach (string name in setup.UnfoundModules) sb.Append("  ").Append(name).Append('\n');
         }
 
-        return sb.ToString();
-    }
-
-    /// <summary>
-    /// Appends the "top" lines of <paramref name="setup"/> and of every project
-    /// it reaches, depth first from the root.
-    /// </summary>
-    /// <remarks>
-    /// The root's tops are printed bare (<c>top</c>) because that is the node the
-    /// user invoked the row on; a referenced project's tops carry its name
-    /// (<c>projB:B0</c>) and the instance path they were entered at
-    /// (<c>top.u_b0</c>), which is what tells two entries of the same project
-    /// apart.
-    /// </remarks>
-    private static void CollectTopLines(
-        SystemVerilogCore.Data.SimulationSetup setup,
-        SystemVerilogCore.Data.SimulationSetup root,
-        System.Collections.Generic.List<string> tops)
-    {
-        CollectTopLines(setup, root, tops, new System.Collections.Generic.List<SystemVerilogCore.Data.SimulationSetup>());
-    }
-
-    private static void CollectTopLines(
-        SystemVerilogCore.Data.SimulationSetup setup,
-        SystemVerilogCore.Data.SimulationSetup root,
-        System.Collections.Generic.List<string> tops,
-        System.Collections.Generic.List<SystemVerilogCore.Data.SimulationSetup> visited)
-    {
-        if (visited.Contains(setup)) return;
-        visited.Add(setup);
-
-        bool isRoot = ReferenceEquals(setup, root);
-        foreach (SystemVerilogCore.Data.SimulationSetup.EntryPoint entry in setup.EntryPoints)
-        {
-            string line = entry.TopName;
-            if (!isRoot && !string.IsNullOrEmpty(setup.Project?.Name))
-            {
-                line = setup.Project!.Name + ":" + line;
-            }
-            if (!string.IsNullOrEmpty(entry.InstancePath)
-                && !string.Equals(entry.InstancePath, entry.TopName, StringComparison.Ordinal))
-            {
-                line += " (" + entry.InstancePath + ")";
-            }
-            if (!tops.Contains(line)) tops.Add(line);
-        }
-
-        foreach (SystemVerilogCore.Data.SimulationSetup.ExternalProjectReference reference
-                 in setup.ExternalProjectReferences)
-        {
-            if (reference.Setup == null) continue;
-            CollectTopLines(reference.Setup, root, tops, visited);
-        }
+        sb.Append('\n');
     }
 
     /// <summary>Reads an optional string property, or null when absent / not a string.</summary>

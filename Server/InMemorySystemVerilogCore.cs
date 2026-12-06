@@ -548,6 +548,12 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         // caller).
         if (!WorkspaceRoots.Contains(rootPath)) WorkspaceRoots.Add(rootPath);
 
+        // The item tree's own root, so GetAbsolutePath / GetProjectRelativePath
+        // resolve against the real folder. Without it the inherited RootPath stays
+        // empty and a caller that needs the project's directory (the simulation
+        // setup's per-project section) has nothing to show.
+        if (string.IsNullOrEmpty(RootPath)) RootPath = rootPath;
+
         // The settings file is read once, from the first root that becomes known.
         // A flag rather than a WorkspaceRoots check: the caller adds the root
         // before calling this, so the list is never empty here.

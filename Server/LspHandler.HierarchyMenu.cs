@@ -280,7 +280,14 @@ public sealed partial class LspHandler
         if (setup == null) return null;
 
         System.Text.StringBuilder sb = new();
-        sb.Append("top: ").Append(setup.TopName ?? buildingBlockName).Append('\n');
+        // The setup is one compile spanning every project it reaches, so report
+        // the tops of ALL of them - a referenced project entered through two
+        // different modules has two, and printing only the first hid the second.
+        System.Collections.Generic.List<string> tops = new();
+        CollectTopLines(setup, setup, tops);
+        if (tops.Count == 0) tops.Add(setup.TopName);
+
+        sb.Append("top: ").Append(string.Join(", ", tops)).Append('\n');
 
         System.Collections.Generic.List<string> files = new();
         foreach (SystemVerilogCore.Documents.IVerilogSourceFile target in setup.GetAllFiles())
@@ -306,6 +313,58 @@ public sealed partial class LspHandler
         }
 
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Appends the "top" lines of <paramref name="setup"/> and of every project
+    /// it reaches, depth first from the root.
+    /// </summary>
+    /// <remarks>
+    /// The root's tops are printed bare (<c>top</c>) because that is the node the
+    /// user invoked the row on; a referenced project's tops carry its name
+    /// (<c>projB:B0</c>) and the instance path they were entered at
+    /// (<c>top.u_b0</c>), which is what tells two entries of the same project
+    /// apart.
+    /// </remarks>
+    private static void CollectTopLines(
+        SystemVerilogCore.Data.SimulationSetup setup,
+        SystemVerilogCore.Data.SimulationSetup root,
+        System.Collections.Generic.List<string> tops)
+    {
+        CollectTopLines(setup, root, tops, new System.Collections.Generic.List<SystemVerilogCore.Data.SimulationSetup>());
+    }
+
+    private static void CollectTopLines(
+        SystemVerilogCore.Data.SimulationSetup setup,
+        SystemVerilogCore.Data.SimulationSetup root,
+        System.Collections.Generic.List<string> tops,
+        System.Collections.Generic.List<SystemVerilogCore.Data.SimulationSetup> visited)
+    {
+        if (visited.Contains(setup)) return;
+        visited.Add(setup);
+
+        bool isRoot = ReferenceEquals(setup, root);
+        foreach (SystemVerilogCore.Data.SimulationSetup.EntryPoint entry in setup.EntryPoints)
+        {
+            string line = entry.TopName;
+            if (!isRoot && !string.IsNullOrEmpty(setup.Project?.Name))
+            {
+                line = setup.Project!.Name + ":" + line;
+            }
+            if (!string.IsNullOrEmpty(entry.InstancePath)
+                && !string.Equals(entry.InstancePath, entry.TopName, StringComparison.Ordinal))
+            {
+                line += " (" + entry.InstancePath + ")";
+            }
+            if (!tops.Contains(line)) tops.Add(line);
+        }
+
+        foreach (SystemVerilogCore.Data.SimulationSetup.ExternalProjectReference reference
+                 in setup.ExternalProjectReferences)
+        {
+            if (reference.Setup == null) continue;
+            CollectTopLines(reference.Setup, root, tops, visited);
+        }
     }
 
     /// <summary>Reads an optional string property, or null when absent / not a string.</summary>

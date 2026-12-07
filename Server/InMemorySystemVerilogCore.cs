@@ -2391,11 +2391,16 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // The real parser is async but free of UI dependencies; the query
         // path is synchronous, so block here (no dispatcher => no deadlock).
         SystemVerilogCore.Verilog.ParsedDocument? parsedDoc = ParseSystemVerilog(text).GetAwaiter().GetResult();
+
+        // There is no fallback: this used to drop into a separate lightweight
+        // scanner when the real parser "could not run", but that branch was
+        // unreachable. ParseEngine returns null only for a null text / file
+        // (both non-null here), and VerilogParser always assigns
+        // ParsedDocument.Root before returning. A genuine failure is a
+        // programming error and should surface, not be papered over with a
+        // second, weaker parse.
         if (parsedDoc == null || parsedDoc.Root == null)
         {
-            // fall back to the lightweight parser when the real parser could
-            // not run (e.g. file object not usable in this host)
-            BuildSymbolsLightweight(text);
             return;
         }
         _parsedDocument = parsedDoc;
@@ -3166,119 +3171,6 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         return -1;
     }
 
-    /// <summary>
-    /// Original lightweight-parser based symbol build; kept as fallback.
-    /// </summary>
-    private void BuildSymbolsLightweight(string text)
-    {
-        ParseResult parsed = LightweightParser.Parse(text);
-
-        // Create an InMemoryBlock per scope, keyed by the Scope instance.
-        var blockByScope = new Dictionary<Scope, InMemoryBlock>();
-        foreach (Scope scope in parsed.Scopes)
-        {
-            var block = new InMemoryBlock(scope.Name, KindToBuildingBlockKind(scope.Kind), this);
-            blockByScope[scope] = block;
-        }
-
-        foreach (SymbolInfo sym in parsed.Symbols)
-        {
-            InMemoryBlock? owner = (sym.Owner != null && blockByScope.TryGetValue(sym.Owner, out var b))
-                ? b : null;
-            // SymbolInfo.End is an exclusive end index; SystemVerilogRange
-            // takes a length.
-            var element = new InMemoryElement(sym.Name, KindToNamedElementKind(sym.Kind),
-                new SystemVerilogRange(sym.Start, sym.End - sym.Start), this, owner);
-            _allElements.Add(element);
-            if (!_byName.TryGetValue(sym.Name, out var list))
-            {
-                list = new List<InMemoryElement>();
-                _byName[sym.Name] = list;
-            }
-            list.Add(element);
-
-            if (owner != null)
-            {
-                owner.AddMember(element);
-            }
-            else
-            {
-                _members.Add(element);
-            }
-        }
-
-        // Register blocks: top-level ones in the file table, nested ones on
-        // their owner block.
-        foreach (var pair in blockByScope)
-        {
-            Scope s = pair.Key;
-            InMemoryBlock b = pair.Value;
-            // attach the declaration element (same name, same range) to the block
-            foreach (InMemoryElement e in _allElements)
-            {
-                if (e.Name == s.Name && e.DefinitionRange is { } r &&
-                    r.StartIndex == s.NameStart)
-                {
-                    b.SelfElement = e;
-                    break;
-                }
-            }
-            if (s.Owner != null && blockByScope.TryGetValue(s.Owner, out var parent))
-            {
-                parent.AddNestedBlock(b);
-            }
-            else
-            {
-                _buildingBlocks[b.Name] = b;
-            }
-        }
-
-        foreach (ReferenceInfo rf in parsed.References)
-        {
-            // ReferenceInfo.End is an exclusive end index; SystemVerilogRange
-            // takes a length.
-            var element = new InMemoryElement(rf.Name, SystemVerilogNamedElementKind.Unknown,
-                new SystemVerilogRange(rf.Start, rf.End - rf.Start), this, null, isReference: true);
-            _allElements.Add(element);
-            if (!_byName.TryGetValue(rf.Name, out var list))
-            {
-                list = new List<InMemoryElement>();
-                _byName[rf.Name] = list;
-            }
-            list.Add(element);
-        }
-    }
-
-    private static SystemVerilogNamedElementKind KindToNamedElementKind(SystemVerilogNamedElementKindLocal kind) => kind switch
-    {
-        SystemVerilogNamedElementKindLocal.Module => SystemVerilogNamedElementKind.Module,
-        SystemVerilogNamedElementKindLocal.Interface => SystemVerilogNamedElementKind.Interface,
-        SystemVerilogNamedElementKindLocal.Package => SystemVerilogNamedElementKind.Package,
-        SystemVerilogNamedElementKindLocal.Program => SystemVerilogNamedElementKind.Program,
-        SystemVerilogNamedElementKindLocal.Checker => SystemVerilogNamedElementKind.Checker,
-        SystemVerilogNamedElementKindLocal.Primitive => SystemVerilogNamedElementKind.Primitive,
-        SystemVerilogNamedElementKindLocal.Class => SystemVerilogNamedElementKind.Class,
-        SystemVerilogNamedElementKindLocal.Function => SystemVerilogNamedElementKind.Function,
-        SystemVerilogNamedElementKindLocal.Task => SystemVerilogNamedElementKind.Task,
-        SystemVerilogNamedElementKindLocal.Parameter => SystemVerilogNamedElementKind.Parameter,
-        SystemVerilogNamedElementKindLocal.LocalParameter => SystemVerilogNamedElementKind.LocalParameter,
-        SystemVerilogNamedElementKindLocal.Port => SystemVerilogNamedElementKind.Port,
-        SystemVerilogNamedElementKindLocal.Net => SystemVerilogNamedElementKind.Net,
-        SystemVerilogNamedElementKindLocal.Typedef => SystemVerilogNamedElementKind.Typedef,
-        _ => SystemVerilogNamedElementKind.Variable,
-    };
-
-    private static SystemVerilogBuildingBlockKind KindToBuildingBlockKind(ScopeKind kind) => kind switch
-    {
-        ScopeKind.Module => SystemVerilogBuildingBlockKind.Module,
-        ScopeKind.Interface => SystemVerilogBuildingBlockKind.Interface,
-        ScopeKind.Package => SystemVerilogBuildingBlockKind.Package,
-        ScopeKind.Program => SystemVerilogBuildingBlockKind.Program,
-        ScopeKind.Checker => SystemVerilogBuildingBlockKind.Checker,
-        ScopeKind.Primitive => SystemVerilogBuildingBlockKind.Primitive,
-        ScopeKind.Class => SystemVerilogBuildingBlockKind.Class,
-        _ => SystemVerilogBuildingBlockKind.Unknown,
-    };
 
     public string Id { get; }
     public string? AbsolutePath { get; }
@@ -3360,18 +3252,19 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     internal List<TokenInfo> GetTokens()
     {
         EnsureBuilt();
-        // Prefer tokens derived from the real parser's color segments when
-        // available (editor-identical coloring); fall back to the lightweight
-        // scanner for files the real parser could not handle.
+        // The tokens come from the real parser's colour spans (the same palette
+        // the editor paints). There used to be a second path that re-scanned the
+        // text with a separate lightweight scanner; it is gone. An empty span
+        // list means the parse produced no colours, and guessing them with a
+        // second scanner only made the highlighting disagree with the parse.
         List<TokenInfo>? parserTokens = GetParserColorTokens();
-        if (parserTokens != null && parserTokens.Count > 0)
+        if (parserTokens == null || parserTokens.Count == 0)
         {
-            parserTokens = NormalizeTokens(parserTokens);
-            _cachedTokens = parserTokens;
-            return parserTokens;
+            return _cachedTokens ??= new List<TokenInfo>();
         }
-        return _cachedTokens ??= NormalizeTokens(
-            LightweightParser.Parse(_codeDocument.GetText()).Tokens);
+        parserTokens = NormalizeTokens(parserTokens);
+        _cachedTokens = parserTokens;
+        return parserTokens;
     }
 
     /// <summary>

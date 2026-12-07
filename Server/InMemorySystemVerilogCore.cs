@@ -461,7 +461,7 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// uses, without the editor type.
     /// </para>
     /// </summary>
-    SystemVerilogCore.Documents.IVerilogIncludeFileFactory?
+    SystemVerilogCore.Data.VerilogIncludeFileFactory?
         SystemVerilogCore.Projects.IVerilogProject.IncludeFileFactory =>
             includeFileFactory ??= new SystemVerilogCore.Data.VerilogIncludeFileFactory(
                 ItemTree, ResolveIncludeSourceFile);

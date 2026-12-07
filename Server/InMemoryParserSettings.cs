@@ -113,21 +113,21 @@ internal sealed class InMemoryParserSettings : IVerilogParserSettings, IVerilogP
 
     // ---- completion candidates that expand on insert ------------------
 
-    public IVerilogAutocompleteItem? CreateModuleInstanceCandidate(string moduleName) =>
+    public VerilogAutocompleteCandidate? CreateModuleInstanceCandidate(string moduleName) =>
         inner.CreateModuleInstanceCandidate(moduleName);
 
-    public IVerilogAutocompleteItem? CreateKeywordCandidate(string keyword) =>
+    public VerilogAutocompleteCandidate? CreateKeywordCandidate(string keyword) =>
         inner.CreateKeywordCandidate(keyword);
 
     // ---- completion candidate enumeration -----------------------------
 
     public void AppendKeywordCandidates(
-        List<IVerilogAutocompleteItem> items,
+        List<VerilogAutocompleteCandidate> items,
         string candidate,
         int candidateStartIndex,
         int lineStartIndex,
         bool systemVerilog,
-        Func<IVerilogAutocompleteItem, bool> itemFilter) =>
+        Func<VerilogAutocompleteCandidate, bool> itemFilter) =>
         inner.AppendKeywordCandidates(
             items, candidate, candidateStartIndex, lineStartIndex, systemVerilog, itemFilter);
 

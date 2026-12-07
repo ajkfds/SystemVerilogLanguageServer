@@ -866,20 +866,6 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         return AddOrUpdateFile(id, absolutePath, text, isSystemVerilog);
     }
 
-    /// <summary>
-    /// Project-wide declaration lookup by name (cross-file definition
-    /// resolution). Only files with the same language kind participate.
-    /// </summary>
-    internal InMemoryElement? FindDeclarationProjectWide(string name)
-    {
-        foreach (InMemoryFile f in _files.Values)
-        {
-            InMemoryElement? d = f.FindDeclarationByName(name);
-            if (d != null) return d;
-        }
-        return null;
-    }
-
     public void RemoveFile(string id)
     {
         if (_files.TryRemove(id, out InMemoryFile? removed))
@@ -930,29 +916,57 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         InMemoryElement? at = mem.FindElementAt(index);
         if (at == null) return System.Array.Empty<ISystemVerilogNamedElement>();
 
-        string name = at.Name;
-        List<ISystemVerilogNamedElement> result = new();
+        // The parser already decided which declaration this site belongs to, so
+        // the answer is "that declaration, plus the sites linked to it" - not a
+        // project-wide name match, which conflates same-named signals in
+        // different scopes and misses nothing only by accident.
+        ISystemVerilogNamedElement? decl = at.ResolveDeclaration();
 
-        // include the declaration first (project-wide, this-file first)
-        ISystemVerilogNamedElement? decl = at.IsReference ? at.ResolveDeclaration() : at;
-        var seen = new HashSet<(string, int, int)>();
-        if (decl is InMemoryElement d && d.DefinitionRange is { } dr && d.File is InMemoryFile df)
+        // Unresolved (the parser could not bind the name): fall back to the
+        // same-name elements in this file, which is all that can be said.
+        if (decl == null)
         {
-            result.Add(new InMemoryElement(d.Name, d.Kind, dr, df, null));
+            return _FindSameNameInFile(mem, at.Name);
+        }
+
+        if (decl is not InMemoryElement declaration) return System.Array.Empty<ISystemVerilogNamedElement>();
+
+        string name = declaration.Name;
+        List<ISystemVerilogNamedElement> result = new();
+        var seen = new HashSet<(string, int, int)>();
+
+        // the declaration first
+        if (declaration.DefinitionRange is { } dr && declaration.File is InMemoryFile df)
+        {
+            result.Add(new InMemoryElement(declaration.Name, declaration.Kind, dr, df, null));
             seen.Add((df.Id, dr.StartIndex, dr.EndIndex));
         }
 
-        // all same-name elements across the project (skip the already-added declaration)
+        // every site linked to it, across the project
         foreach (InMemoryFile f in _files.Values)
         {
             foreach (InMemoryElement e in f.GetElementsByName(name))
             {
+                if (!ReferenceEquals(e.Declaration, declaration)) continue;
                 if (e.DefinitionRange is { } r && seen.Add((f.Id, r.StartIndex, r.EndIndex)))
                 {
                     result.Add(new InMemoryElement(e.Name, e.Kind, r, f, null));
                 }
             }
         }
+        return result;
+    }
+
+    /// <summary>
+    /// Every same-name element in <paramref name="file"/>. Only used when the
+    /// parser could not resolve a reference: with no declaration to link to,
+    /// this is the whole answer.
+    /// </summary>
+    private static IReadOnlyList<ISystemVerilogNamedElement> _FindSameNameInFile(
+        InMemoryFile file, string name)
+    {
+        List<ISystemVerilogNamedElement> result = new();
+        foreach (InMemoryElement e in file.GetElementsByName(name)) result.Add(e);
         return result;
     }
 
@@ -2990,11 +3004,18 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
-    /// Walks the parsed building-block tree and registers every reference
-    /// site reported by the real parser (DataObject.DefinedReference /
-    /// UsedReferences / AssignedReferences) as InMemoryElements, so the LSP
-    /// references / definition queries work on real parser data.
+    /// Walks the parsed building-block tree and registers every reference site
+    /// the parser recorded (<c>DataObject.DefinedReference</c> /
+    /// <c>UsedReferences</c> / <c>AssignedReferences</c>), keeping the link from
+    /// each reference to the declaration it resolved to.
     /// </summary>
+    /// <remarks>
+    /// The link is the point: a <c>DataObject</c> IS the declaration and it
+    /// owns the references, so the parser has already decided which declaration
+    /// a use site belongs to. Re-resolving by name at query time - which is what
+    /// this used to do - loses that decision, and with it scope and cross-file
+    /// resolution.
+    /// </remarks>
     private void AppendReferences(SystemVerilogCore.Verilog.BuildingBlocks.BuildingBlock? block, HashSet<SystemVerilogCore.Verilog.DataObjects.DataObject> visited)
     {
         if (block == null) return;
@@ -3016,15 +3037,26 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     {
         if (dataObject == null || !visited.Add(dataObject)) return;
 
-        // declaration site
-        if (dataObject.DefinedReference is { } definedRef && definedRef.Length > 0)
+        // The declaration element this object's references point at.
+        //
+        // It normally already exists: BuildSymbolsFromParsedDocument registers
+        // one element per declared member. Creating a second one here (which is
+        // what happened before) left two declaration elements for the same name
+        // in the table, and the references were linked to the one the query
+        // never saw - so "find references" returned nothing. Reuse the existing
+        // element and only make one when the declaration is not a registered
+        // member (a local variable inside a statement, say).
+        InMemoryElement? declaration = FindDeclarationByName(dataObject.Name);
+        if (declaration == null
+            && dataObject.DefinedReference is { } definedRef && definedRef.Length > 0)
         {
-            RegisterReference(dataObject.Name, definedRef.Index, definedRef.Length, isDeclaration: true);
+            declaration = RegisterReference(
+                dataObject.Name, definedRef.Index, definedRef.Length, isDeclaration: true);
         }
 
-        // use sites
-        AppendReferenceList(dataObject.Name, dataObject.UsedReferences);
-        AppendReferenceList(dataObject.Name, dataObject.AssignedReferences);
+        // Use sites, each linked to the declaration they resolved to.
+        AppendReferenceList(dataObject.Name, dataObject.UsedReferences, declaration);
+        AppendReferenceList(dataObject.Name, dataObject.AssignedReferences, declaration);
 
         // members of struct / class objects carry their own references
         if (dataObject.NamedElements != null)
@@ -3039,17 +3071,27 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         }
     }
 
-    private void AppendReferenceList(string name, List<SystemVerilogCore.Verilog.WordReference>? references)
+    private void AppendReferenceList(
+        string name,
+        List<SystemVerilogCore.Verilog.WordReference>? references,
+        InMemoryElement? declaration)
     {
         if (references == null) return;
         foreach (SystemVerilogCore.Verilog.WordReference reference in references)
         {
             if (reference == null || reference.Length <= 0) continue;
-            RegisterReference(name, reference.Index, reference.Length, isDeclaration: false);
+            // A declaration site also appears in AssignedReferences (a port, a
+            // net with an initialiser); pointing it at itself would make the
+            // declaration show up as one of its own references.
+            if (declaration != null && reference.Index == declaration.Range.StartIndex) continue;
+            InMemoryElement element =
+                RegisterReference(name, reference.Index, reference.Length, isDeclaration: false);
+            element.Declaration = declaration;
         }
     }
 
-    private void RegisterReference(string name, int index, int length, bool isDeclaration)
+    private InMemoryElement RegisterReference(
+        string name, int index, int length, bool isDeclaration)
     {
         // The plugin's WordReference.Length is the distance to the *next* token
         // (an editor mark convention that also covers the whitespace and
@@ -3069,6 +3111,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             _byName[name] = list;
         }
         list.Add(element);
+        return element;
     }
 
     /// <summary>
@@ -3632,6 +3675,25 @@ internal sealed class InMemoryElement : ISystemVerilogNamedElement
     /// </summary>
     internal SystemVerilogCore.Verilog.INamedElement? Source { get; init; }
 
+    /// <summary>
+    /// The declaration element this reference actually resolved to during the
+    /// parse, or null for a declaration site and for an unresolved reference.
+    /// </summary>
+    /// <remarks>
+    /// This is the link the parser already made: a
+    /// <see cref="SystemVerilogCore.Verilog.DataObjects.DataObject"/> owns its
+    /// <c>UsedReferences</c> / <c>AssignedReferences</c>, so the reference and
+    /// its declaration are two ends of one object. Recording it here is what
+    /// keeps <c>textDocument/definition</c> and
+    /// <c>textDocument/references</c> on the same data the parser produced
+    /// (the same data <c>ConnectionCheck</c> traces). It used to be dropped,
+    /// and every query re-resolved by NAME - which is wrong for the reasons
+    /// the parser exists to get right: two signals may share a name in
+    /// different scopes, and a name may resolve to a declaration in another
+    /// file.
+    /// </remarks>
+    internal InMemoryElement? Declaration { get; set; }
+
     public SystemVerilogRange? DefinitionRange => Range;
 
     public ISystemVerilogBuildingBlock? Owner => _ownerBlock;
@@ -3639,14 +3701,13 @@ internal sealed class InMemoryElement : ISystemVerilogNamedElement
     public ISystemVerilogFile? File => _file;
 
     /// <summary>
-    /// Resolves this reference to its declaration: first a declaration of
-    /// the same name in the same file, otherwise a project-wide lookup.
+    /// The declaration this reference resolved to, or this element itself when
+    /// it is a declaration. Null when the parser could not resolve the name.
     /// </summary>
     public ISystemVerilogNamedElement? ResolveDeclaration()
     {
-        InMemoryElement? local = _file.FindDeclarationByName(Name);
-        if (local != null) return local;
-        return _file.ProjectOwner?.FindDeclarationProjectWide(Name);
+        if (!IsReference) return this;
+        return Declaration;
     }
 }
 

@@ -488,11 +488,16 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// <summary>
     /// The root of this project's item tree.
     /// </summary>
-    SystemVerilogCore.Projects.IVerilogItemTree
+    /// <remarks>
+    /// The project IS the tree root (<see cref="SystemVerilogCore.Data.VerilogItemProject"/>),
+    /// and every file is a node of it, so the include walk reads this project's
+    /// own <c>FindByRelativePath</c> / <c>FindByName</c>. A separate adapter
+    /// (<c>InMemoryItemTree</c>) used to re-implement those two lookups over the
+    /// file table; it was a second implementation of the same thing and is gone.
+    /// </remarks>
+    SystemVerilogCore.Data.VerilogItemProject
         SystemVerilogCore.Projects.IVerilogProject.Items =>
             this;
-
-    private InMemoryItemTree? itemTree;
 
     /// <summary>
     /// Absolute workspace root folders (reported by the client at initialize).
@@ -984,7 +989,6 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
 // tree are the same structure.
 internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     ISystemVerilogFile,
-    SystemVerilogCore.Projects.IVerilogItem,
     // The parser-facing identity view: a parse records which file a diagnostic
     // came from, and the buffer has to answer that.
     SystemVerilogCore.Documents.IVerilogDocumentFile,
@@ -1269,8 +1273,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// Returning null used to be right when this host had no tree; now it would
     /// silently drop that record.
     /// </remarks>
-    SystemVerilogCore.Projects.IVerilogItemList?
-        SystemVerilogCore.Documents.IVerilogSourceFile.ChildItems => Items;
+
 
     /// <summary>
     /// Replaces this file's buffer with one holding <paramref name="text"/>, so a
@@ -1351,33 +1354,6 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         ProjectOwner?.GetProjectRelativePath(AbsolutePath) ?? Id;
     string SystemVerilogCore.Documents.IVerilogDocumentFile.Name =>
         System.IO.Path.GetFileName(AbsolutePath ?? Id) ?? Id;
-    // ---- SystemVerilogCore.Projects.IVerilogItem ---------------------
-    // The parser-facing view of a tree item. AbsolutePath is the identity the
-    // language server has; the relative path is derived from the project root.
-
-    string SystemVerilogCore.Projects.IVerilogItem.Name =>
-        System.IO.Path.GetFileName(AbsolutePath ?? Id) ?? Id;
-
-    string SystemVerilogCore.Projects.IVerilogItem.RelativePath =>
-        ProjectOwner?.GetProjectRelativePath(AbsolutePath) ?? Id;
-
-    /// <summary>
-    /// This file's children, or null.
-    ///
-    /// <para>
-    /// The language server has no item tree: its hierarchy is derived from the
-    /// parse results on demand, not stored as mutable children. Null is the
-    /// correct answer, and the parser simply skips the write.
-    /// </para>
-    /// </summary>
-    /// <summary>
-    /// This file's children in the project's item tree (the same list
-    /// <see cref="SystemVerilogCore.Documents.IVerilogSourceFile.ChildItems"/>
-    /// answers with).
-    /// </summary>
-    SystemVerilogCore.Projects.IVerilogItemList?
-        SystemVerilogCore.Projects.IVerilogItem.Items => Items;
-
     private InMemoryDocument? _document;
     private readonly List<InMemoryElement> _allElements = new();
     private readonly Dictionary<string, List<InMemoryElement>> _byName = new();
@@ -3891,67 +3867,6 @@ internal sealed class InMemoryDocument : ISystemVerilogDocument
 
     public ISystemVerilogNamedElement? FindElementAt(int index) =>
         ((InMemoryFile)File).FindElementAt(index);
-}
-
-/// <summary>
-/// Adapts an <see cref="InMemoryProject"/>'s item table to the parser-facing
-/// <see cref="SystemVerilogCore.Projects.IVerilogItemTree"/> surface.
-///
-/// <para>
-/// The parser resolves <c>`include</c> targets by asking two questions: "is
-/// there a file at this project-relative path" and "is there a file with this
-/// name anywhere". Both are answered over the project's own file table, so the
-/// language server no longer has to fake an editor item tree.
-/// </para>
-/// </summary>
-internal sealed class InMemoryItemTree : SystemVerilogCore.Projects.IVerilogItemTree
-{
-    private readonly InMemoryProject project;
-
-    public InMemoryItemTree(InMemoryProject project)
-    {
-        this.project = project;
-    }
-
-    /// <summary>
-    /// Returns the file at <paramref name="relativePath"/>, or null. Paths are
-    /// compared '/'-normalised and case-insensitively.
-    /// </summary>
-    public SystemVerilogCore.Projects.IVerilogItem? FindByRelativePath(string relativePath)
-    {
-        if (string.IsNullOrEmpty(relativePath)) return null;
-        string target = Normalize(relativePath);
-        foreach (InMemoryFile file in project.FilesInternal)
-        {
-            if (Normalize(project.GetProjectRelativePath(file.AbsolutePath)) == target) return file;
-        }
-        return null;
-    }
-
-    /// <summary>
-    /// Returns a file whose name matches <paramref name="fileName"/>, or null.
-    /// Any directory prefix is stripped first, because the caller may pass
-    /// "include_directory/defs.sv" while the table is keyed by "defs.sv".
-    /// </summary>
-    public SystemVerilogCore.Projects.IVerilogItem? FindByName(string fileName)
-    {
-        if (string.IsNullOrEmpty(fileName)) return null;
-        string name = fileName;
-        int slash = name.LastIndexOf('/');
-        if (slash >= 0) name = name.Substring(slash + 1);
-
-        foreach (InMemoryFile file in project.FilesInternal)
-        {
-            string? relativePath = project.GetProjectRelativePath(file.AbsolutePath);
-            string candidate = relativePath == null ? "" : Normalize(relativePath);
-            int candidateSlash = candidate.LastIndexOf('/');
-            string candidateName = candidateSlash >= 0 ? candidate.Substring(candidateSlash + 1) : candidate;
-            if (string.Equals(candidateName, name, StringComparison.OrdinalIgnoreCase)) return file;
-        }
-        return null;
-    }
-
-    private static string Normalize(string? path) => (path ?? "").Replace('\\', '/');
 }
 
 internal sealed class RootBlock : ISystemVerilogBuildingBlock

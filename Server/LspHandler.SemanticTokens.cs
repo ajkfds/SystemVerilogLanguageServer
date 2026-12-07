@@ -41,7 +41,7 @@ public sealed partial class LspHandler
     /// <param name="rangeEndLine">Last line to emit (0-based, inclusive).</param>
     private static List<int> BuildSemanticTokenData(
         List<TokenInfo> tokens,
-        ISystemVerilogCodeDocument document,
+        SystemVerilogCore.Documents.EditableTextDocument document,
         int rangeStartLine,
         int rangeEndLine)
     {

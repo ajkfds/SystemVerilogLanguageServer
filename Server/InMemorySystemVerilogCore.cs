@@ -1274,8 +1274,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     /// <remarks>
     /// Not null any more: the tree is SystemVerilogCore's (<c>VerilogItem.Items</c>,
-    /// inherited), and the parser records a parsed instance there through
-    /// <see cref="SystemVerilogCore.Documents.IVerilogInstanceRecorder"/>.
+    /// inherited), and the parser records a parsed instance there directly.
     /// Returning null used to be right when this host had no tree; now it would
     /// silently drop that record.
     /// </remarks>
@@ -3333,7 +3332,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     // The buffer is SystemVerilogCore's (Documents.EditableTextDocument), so the
     // data layer owns it instead of this host borrowing a document type.
     private SystemVerilogCore.Documents.EditableTextDocument _codeDocument;
-    public ISystemVerilogCodeDocument CodeDocument => _codeDocument;
+    public SystemVerilogCore.Documents.EditableTextDocument CodeDocument => _codeDocument;
 
     /// <summary>Project this file belongs to (set by the project on add).</summary>
     internal InMemoryProject? ProjectOwner;
@@ -3849,11 +3848,11 @@ internal sealed class InMemoryBlock : ISystemVerilogBuildingBlock
 
     internal void AddNestedBlock(InMemoryBlock block) => _nested[block.Name] = block;
 
-    public IReadOnlyList<ISystemVerilogAutocompleteItem> AutocompleteItems
+    public IReadOnlyList<SystemVerilogAutocompleteItem> AutocompleteItems
     {
         get
         {
-            List<ISystemVerilogAutocompleteItem> items = new();
+            List<SystemVerilogAutocompleteItem> items = new();
             foreach (ISystemVerilogNamedElement member in _members)
             {
                 items.Add(new SystemVerilogAutocompleteItem(
@@ -4005,12 +4004,12 @@ internal sealed class RootBlock : ISystemVerilogBuildingBlock
 
     SystemVerilogNamedElementKind ISystemVerilogNamedElement.Kind => SystemVerilogNamedElementKind.Unknown;
 
-    public IReadOnlyList<ISystemVerilogAutocompleteItem> AutocompleteItems
+    public IReadOnlyList<SystemVerilogAutocompleteItem> AutocompleteItems
     {
         get
         {
             InMemoryFile mem = (InMemoryFile)File!;
-            List<ISystemVerilogAutocompleteItem> items = new();
+            List<SystemVerilogAutocompleteItem> items = new();
             foreach (ISystemVerilogNamedElement member in mem.Members)
             {
                 items.Add(new SystemVerilogAutocompleteItem(member.Name, SystemVerilogAutocompleteItemKind.Unknown));

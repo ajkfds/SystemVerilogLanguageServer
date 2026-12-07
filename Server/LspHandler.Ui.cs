@@ -351,7 +351,7 @@ public sealed partial class LspHandler
                     if (!string.Equals(file.Id, activeUri, StringComparison.Ordinal)) continue;
                 }
 
-                ISystemVerilogCodeDocument doc = file.CodeDocument;
+                SystemVerilogCore.Documents.EditableTextDocument doc = file.CodeDocument;
                 foreach (ISystemVerilogDiagnostic diagnostic in file.Diagnostics)
                 {
                     int line = doc.GetLineAt(diagnostic.Range.StartIndex);

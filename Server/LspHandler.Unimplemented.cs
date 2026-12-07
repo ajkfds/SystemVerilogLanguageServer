@@ -75,7 +75,7 @@ public sealed partial class LspHandler
             int startChar = rs.TryGetProperty("character", out var sc) ? sc.GetInt32() : 0;
             int endLine = re.TryGetProperty("line", out var el) ? el.GetInt32() : 0;
             int endChar = re.TryGetProperty("character", out var ec) ? ec.GetInt32() : 0;
-            ISystemVerilogCodeDocument doc = file.CodeDocument;
+            SystemVerilogCore.Documents.EditableTextDocument doc = file.CodeDocument;
             rangeStart = doc.GetLineStartIndex(startLine) + startChar;
             rangeEnd = doc.GetLineStartIndex(endLine) + endChar;
         }
@@ -315,7 +315,7 @@ public sealed partial class LspHandler
         if (!parameters.TryGetProperty("positions", out var positions) || positions.ValueKind != JsonValueKind.Array)
             return Array.Empty<SelectionRange>();
 
-        ISystemVerilogCodeDocument doc = file.CodeDocument;
+        SystemVerilogCore.Documents.EditableTextDocument doc = file.CodeDocument;
         List<SelectionRange> result = new();
         foreach (JsonElement p in positions.EnumerateArray())
         {
@@ -387,7 +387,7 @@ public sealed partial class LspHandler
         InMemoryProject project = GetOrCreateProjectForUri(uri);
         if (project.FindFile(uri) is not InMemoryFile file) return Array.Empty<DocumentLink>();
 
-        ISystemVerilogCodeDocument doc = file.CodeDocument;
+        SystemVerilogCore.Documents.EditableTextDocument doc = file.CodeDocument;
         List<DocumentLink> links = new();
         for (int line = 0; line < doc.LineCount; line++)
         {

@@ -176,7 +176,7 @@ public sealed partial class LspHandler
     /// </summary>
     private static string GetLineIndent(InMemoryFile file, int index)
     {
-        ISystemVerilogCodeDocument doc = file.CodeDocument;
+        SystemVerilogCore.Documents.EditableTextDocument doc = file.CodeDocument;
         int line = doc.GetLineAt(index);
         string text = doc.GetLineText(line);
         int i = 0;

@@ -2192,7 +2192,7 @@ public sealed partial class LspHandler
 
         // If the caret sits just after the last character of a word (the
         // usual editor caret position), step back so TryGetWord finds it.
-        ISystemVerilogCodeDocument doc = found.CodeDocument;
+        SystemVerilogCore.Documents.EditableTextDocument doc = found.CodeDocument;
         if ((index >= doc.Length || !char.IsLetterOrDigit(doc.GetCharAt(index))) && index > 0
             && (char.IsLetterOrDigit(doc.GetCharAt(index - 1)) || doc.GetCharAt(index - 1) == '_' || doc.GetCharAt(index - 1) == '$'))
         {
@@ -2302,7 +2302,7 @@ public sealed partial class LspHandler
 
     private static LspRange ToLspRange(ISystemVerilogFile file, SystemVerilogRange range)
     {
-        ISystemVerilogCodeDocument doc = file.CodeDocument;
+        SystemVerilogCore.Documents.EditableTextDocument doc = file.CodeDocument;
         int startLine = doc.GetLineAt(range.StartIndex);
         int startCol = range.StartIndex - doc.GetLineStartIndex(startLine);
         int endIndex = range.EndIndex;

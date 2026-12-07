@@ -111,7 +111,7 @@ public sealed partial class LspHandler
         int line = element.TryGetProperty("line", out var lineProp) ? lineProp.GetInt32() : 0;
         int character = element.TryGetProperty("character", out var charProp) ? charProp.GetInt32() : 0;
 
-        ISystemVerilogCodeDocument doc = file.CodeDocument;
+        SystemVerilogCore.Documents.EditableTextDocument doc = file.CodeDocument;
         if (line < 0) line = 0;
         if (line >= doc.LineCount) line = doc.LineCount - 1;
         if (line < 0) return 0;

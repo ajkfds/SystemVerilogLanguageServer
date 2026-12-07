@@ -3756,37 +3756,6 @@ internal sealed class InMemoryBlock : ISystemVerilogBuildingBlock
 
     internal void AddNestedBlock(InMemoryBlock block) => _nested[block.Name] = block;
 
-    public IReadOnlyList<SystemVerilogAutocompleteItem> AutocompleteItems
-    {
-        get
-        {
-            List<SystemVerilogAutocompleteItem> items = new();
-            foreach (ISystemVerilogNamedElement member in _members)
-            {
-                items.Add(new SystemVerilogAutocompleteItem(
-                    member.Name,
-                    member.Kind switch
-                    {
-                        SystemVerilogNamedElementKind.Module => SystemVerilogAutocompleteItemKind.Module,
-                        SystemVerilogNamedElementKind.Interface => SystemVerilogAutocompleteItemKind.Interface,
-                        SystemVerilogNamedElementKind.Package => SystemVerilogAutocompleteItemKind.Package,
-                        SystemVerilogNamedElementKind.Program => SystemVerilogAutocompleteItemKind.Program,
-                        SystemVerilogNamedElementKind.Checker => SystemVerilogAutocompleteItemKind.Checker,
-                        SystemVerilogNamedElementKind.Primitive => SystemVerilogAutocompleteItemKind.Primitive,
-                        SystemVerilogNamedElementKind.Class => SystemVerilogAutocompleteItemKind.Class,
-                        SystemVerilogNamedElementKind.Function => SystemVerilogAutocompleteItemKind.Function,
-                        SystemVerilogNamedElementKind.Task => SystemVerilogAutocompleteItemKind.Task,
-                        SystemVerilogNamedElementKind.Typedef => SystemVerilogAutocompleteItemKind.Typedef,
-                        SystemVerilogNamedElementKind.Net => SystemVerilogAutocompleteItemKind.Net,
-                        SystemVerilogNamedElementKind.Port => SystemVerilogAutocompleteItemKind.Port,
-                        SystemVerilogNamedElementKind.Parameter => SystemVerilogAutocompleteItemKind.Parameter,
-                        SystemVerilogNamedElementKind.LocalParameter => SystemVerilogAutocompleteItemKind.LocalParameter,
-                        _ => SystemVerilogAutocompleteItemKind.Variable,
-                    }));
-            }
-            return items;
-        }
-    }
 
     public ISystemVerilogBuildingBlock? Owner => null;
 }
@@ -3850,6 +3819,11 @@ internal sealed class RootBlock : ISystemVerilogBuildingBlock
     public ISystemVerilogBuildingBlock? Owner => null;
 
     SystemVerilogNamedElementKind ISystemVerilogNamedElement.Kind => SystemVerilogNamedElementKind.Unknown;
+
+    // NOTE: `AutocompleteItems` used to be here, building a candidate list from
+    // the members. Nothing read it (the completion path goes through
+    // CompletionProvider and the parser's name spaces), so the contract member
+    // and both implementations were removed.
 
     public IReadOnlyList<SystemVerilogAutocompleteItem> AutocompleteItems
     {

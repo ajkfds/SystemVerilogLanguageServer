@@ -766,8 +766,7 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
 
             // The text changed: the per-instance parse results this file produced
             // are stale. Drop them so an expand re-parses the current source.
-            (file as SystemVerilogCore.Documents.IVerilogSourceFileInstanceCache)
-                ?.ClearInstanceParsedDocuments();
+            file.ClearInstanceParsedDocuments();
         }
     }
 
@@ -997,25 +996,13 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     // plugin's VerilogFile (which is what kept six parse / provider call sites
     // naming the editor assembly).
     SystemVerilogCore.Documents.IVerilogSourceFile,
-    // The write side of the parse result. The UI-free engine stores what it
-    // parsed through these contracts (the editor fills the same slots while
-    // accepting a parse result); without them the result is discarded and every
-    // reader - hierarchy, completion, snippets, diagnostics - sees nothing.
-    SystemVerilogCore.Documents.IVerilogSourceFileParseCache,
-    SystemVerilogCore.Documents.IVerilogSourceFileInstanceCache,
     // What the project's name spaces need from a file: the declaration lookup
     // that resolves a name to its element. Without this the parse could not
     // register its building blocks (RegisterNameSpace.Register silently skips a
     // file that does not implement it), so the parse had to be handed the
     // plugin's VerilogFile. Implementing it here lets the parse take the
     // contract.
-    SystemVerilogCore.Verilog.IVerilogNameSpaceFile,
-    // Hands out the instance items this host derives, so the simulation setup
-    // can read an instance's parse result without the editor's item tree.
-    SystemVerilogCore.Documents.IVerilogInstanceItemSource,
-    // The recording side of the same thing: the parser registers an instance it
-    // parsed, because this host has no item tree to put a node in.
-    SystemVerilogCore.Documents.IVerilogInstanceItemSourceProvider
+    SystemVerilogCore.Verilog.IVerilogNameSpaceFile
 {
     // ---- SystemVerilogCore.Verilog.IVerilogNameSpaceFile -------------------
 
@@ -1035,7 +1022,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// simulation setup needs. Returning null means "no such instance", and the
     /// caller falls back to the definition file.
     /// </remarks>
-    object? SystemVerilogCore.Documents.IVerilogInstanceItemSource.FindInstanceItem(string name)
+    public object? FindInstanceItem(string name)
     {
         try
         {
@@ -1085,7 +1072,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     private readonly Dictionary<string, SystemVerilogCore.Verilog.ParsedDocument> recordedInstances = new();
 
-    void SystemVerilogCore.Documents.IVerilogInstanceItemSourceProvider.RegisterInstanceItem(
+    public void RegisterInstanceItem(
         string instanceName, SystemVerilogCore.Parsing.IParsedDocument parsedDocument)
     {
         if (string.IsNullOrEmpty(instanceName)) return;
@@ -1130,7 +1117,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     // own state now (the tree is the project's), so the parse result belongs on
     // this object - which is the file the engine was handed.
 
-    void SystemVerilogCore.Documents.IVerilogSourceFileParseCache.SetVerilogParsedResult(
+    public void SetVerilogParsedResult(
         SystemVerilogCore.Parsing.IParsedDocument parsedDocument)
     {
         _parsedDocument = parsedDocument as SystemVerilogCore.Verilog.ParsedDocument;
@@ -1151,7 +1138,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private readonly Dictionary<string, SystemVerilogCore.Parsing.IParsedDocument>
         instanceParsedDocuments = new(StringComparer.Ordinal);
 
-    void SystemVerilogCore.Documents.IVerilogSourceFileInstanceCache.RegisterInstanceParsedDocument(
+    public void RegisterInstanceParsedDocument(
         string instanceKey, SystemVerilogCore.Parsing.IParsedDocument parsedDocument)
     {
         if (string.IsNullOrEmpty(instanceKey) || parsedDocument == null) return;
@@ -1161,7 +1148,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         }
     }
 
-    void SystemVerilogCore.Documents.IVerilogSourceFileInstanceCache.ClearInstanceParsedDocuments()
+    public void ClearInstanceParsedDocuments()
     {
         lock (instanceParsedDocuments)
         {

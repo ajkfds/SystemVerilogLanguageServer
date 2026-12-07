@@ -369,7 +369,7 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// per-project property, and it is the same type the editor delegates to, so
     /// both hosts parse with one implementation.
     /// </summary>
-    SystemVerilogCore.Projects.IVerilogProjectSettings?
+    SystemVerilogCore.Verilog.VerilogProjectSettings?
         SystemVerilogCore.Projects.IVerilogProject.Settings
     {
         get
@@ -1222,7 +1222,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// nothing sets (null), and every consumer then reported "the project has no
     /// Verilog property".
     /// </remarks>
-    SystemVerilogCore.Projects.IVerilogProjectSettings?
+    SystemVerilogCore.Verilog.VerilogProjectSettings?
         SystemVerilogCore.Documents.IVerilogSourceFile.ProjectSettings =>
         (ProjectOwner as SystemVerilogCore.Projects.IVerilogProject)?.Settings;
 

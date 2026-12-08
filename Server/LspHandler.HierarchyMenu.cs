@@ -195,12 +195,20 @@ public sealed partial class LspHandler
         InMemoryFile? file = TryLoadFileFromDisk(project, normalized);
         if (file == null) return null;
 
-        // Parsing is lazy (initialize only lists the files), so a request that
-        // walks instantiations - the simulation setup does exactly that - would
-        // see only the files opened so far and silently miss the dependencies.
-        // Finish the workspace parse first, exactly like the hierarchy
-        // expansion does.
-        InMemoryFile.EnsureProjectBuilt(project);
+        // Parsing is lazy (initialize only builds the building-block INDEX), so
+        // a request that walks instantiations - the simulation setup does
+        // exactly that - would see only names and silently miss the
+        // dependencies. Collecting the files a simulator would compile walks
+        // every instantiation in the design, so it needs the bodies of the
+        // whole design - not just the index the hierarchy's first load builds.
+        //
+        // EVERY project, not just this node's: a `// @project <name>`
+        // instantiation makes the collector descend into the referenced
+        // project's files, and those are index-only too.
+        foreach (InMemoryProject each in _core.Projects)
+        {
+            InMemoryFile.EnsureProjectBuilt(each);
+        }
 
         // The simulation setup walks the instance tree. This host answers that
         // walk from the UI-free builder (FindInstanceItem), so nothing has to be

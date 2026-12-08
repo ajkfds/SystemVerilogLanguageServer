@@ -404,6 +404,20 @@ public sealed partial class LspHandler
         {
             added.AddRange(ScanWorkspaceFiles(project, CancellationToken.None));
         }
+
+        // The FIRST load only needs to know which names each file declares: the
+        // hierarchy shows building blocks until the user clicks one, and that
+        // click is what parses the bodies (see HandleReparse /
+        // StartHierarchyWalk). So this pass is an INDEX parse (a header scan per
+        // file, bodies skipped) instead of a full one - which is what makes a
+        // project with many files/instances show its tree quickly.
+        IndexFiles(added, CancellationToken.None);
+
+        // The full parse still runs, in the background, so cross-file
+        // resolution (references, diagnostics, snippets) sees whole files
+        // without the user having to click through the design first. It is
+        // deliberately behind the index pass and cancellable, so the tree is
+        // never blocked by it.
         if (added.Count <= Options.MaxEagerParseFiles)
         {
             ParseFiles(added, CancellationToken.None);
@@ -411,7 +425,7 @@ public sealed partial class LspHandler
         }
 
         Options.WriteLog(
-            $"workspace: {added.Count} files, parsing in background (eager threshold {Options.MaxEagerParseFiles})");
+            $"workspace: {added.Count} files, full parse in background (eager threshold {Options.MaxEagerParseFiles})");
         Task.Run(() =>
         {
             try
@@ -423,6 +437,28 @@ public sealed partial class LspHandler
                 Console.Error.WriteLine($"background workspace parse failed: {ex.Message}");
             }
         });
+    }
+
+    /// <summary>
+    /// Builds the building-block index of every file in
+    /// <paramref name="files"/>: one entry per module / interface / package,
+    /// with the bodies skipped.
+    /// </summary>
+    /// <remarks>
+    /// This is the hierarchy view's first load. It answers "which names does
+    /// this file declare", which is all the tree shows before a node is
+    /// clicked, and costs a header scan per file instead of a full parse - the
+    /// difference between a tree that appears and one that does not on a
+    /// project with many files and instances.
+    /// </remarks>
+    private static void IndexFiles(IReadOnlyList<InMemoryFile> files, CancellationToken cancellationToken)
+    {
+        foreach (InMemoryFile file in files)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            file.EnsureIndexBuilt();
+        }
+        Console.Error.WriteLine($"workspace: {files.Count} SystemVerilog/Verilog files indexed");
     }
 
     // NOTE: the eager-parse threshold used to be a private const here. It is
@@ -659,11 +695,13 @@ public sealed partial class LspHandler
     /// </summary>
     private static void ParseFiles(IReadOnlyList<InMemoryFile> files, CancellationToken cancellationToken)
     {
-        // pass 1: register every file's building blocks
+        // pass 1: parse every file fully. ForceBuild is a no-op on an
+        // already-parsed file, so this promotes the index-only ones (the first
+        // load) and leaves the rest alone.
         foreach (InMemoryFile file in files)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            file.ForceBuild();
+            file.EnsureBuiltForResolve();
         }
 
         // pass 2: re-parse the files that still report errors so cross-file
@@ -834,6 +872,9 @@ public sealed partial class LspHandler
             parentUri = NormalizeUri(parentElement.GetString() ?? string.Empty);
         }
 
+        // The click's own parse: ONE level, which is what the user is looking
+        // at right now (the node's own instantiations). This is the parse whose
+        // diagnostics the client shows, so it runs before the reply.
         bool parsedAsInstance = instancePath != null
             && instancePath.Count > 0
             && file.RebuildAsInstance(parentUri, instancePath);
@@ -842,6 +883,24 @@ public sealed partial class LspHandler
             file.Rebuild();
         }
         PushDiagnostics(project, uri);
+
+        // ...and, in parallel, the walk that fills in everything BELOW that
+        // level. The first load only built the building-block index (names,
+        // bodies skipped), so the tree shows names and nothing deeper until
+        // something parses the bodies; this is that something. It runs in the
+        // background and a newer click cancels it, so clicking along a deep
+        // tree stays cheap.
+        _core.StartHierarchyWalk(new InMemorySystemVerilogCore.HierarchyWalkRoot
+        {
+            // The chain is based on the file the expansion was requested on,
+            // which the client echoes back as parentUri (the same base the
+            // expand token uses). Without it the chain cannot be resolved: a
+            // depth-2 chain carries its ancestors, which the immediate parent
+            // does not declare.
+            Uri = parentUri ?? uri,
+            InstancePath = instancePath ?? (IReadOnlyList<string>)Array.Empty<string>(),
+        });
+
         return new { parsed = true, instance = parsedAsInstance };
     }
 
@@ -1112,6 +1171,10 @@ public sealed partial class LspHandler
         // an edit means the buffer no longer matches the file on disk: the
         // hierarchy shows the editor's "unsaved edits" shine badge for it
         file.SetDirty(true);
+        // ...and it makes any running hierarchy walk stale: that walk is
+        // parsing the PREVIOUS text, so letting it finish would publish nodes
+        // for code that no longer exists. The next click starts a fresh one.
+        _core.CancelHierarchyWalk();
         // Re-parse so the first query after an edit sees real-parser results.
         //
         // If the document is open AS AN INSTANCE (the user clicked it in the RTL

@@ -45,6 +45,12 @@ public static class LspServerHost
         options ??= new LspServerOptions();
 
         InMemorySystemVerilogCore core = new();
+        // The background hierarchy walk parses the design below a clicked node,
+        // so it is turned on only here - for a real session with a client that
+        // redraws as the levels land. A headless host (the test suite, a
+        // one-shot command) leaves it off so its parse results stay stable.
+        // See InMemorySystemVerilogCore.BackgroundHierarchyWalkEnabled.
+        core.BackgroundHierarchyWalkEnabled = true;
         LspHandler handler = new(core) { Options = options };
         // The host's own menu rows (a wrapper's settings) are installed before
         // the first request can arrive, so the very first rtl/hierarchyMenu

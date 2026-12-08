@@ -243,6 +243,260 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// </summary>
     public ISystemVerilogProject GetOrCreateProjectPublic(string projectId) =>
         GetOrCreateProject(projectId);
+
+    // ------------------------------------------------------------------
+    // Hierarchy walk (the background parse below a clicked node)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Cancels the running hierarchy walk. Only one runs at a time: a click
+    /// starts a walk, and a second click abandons the first (see
+    /// <see cref="StartHierarchyWalk"/>).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The parse is the expensive part, so the token travels into it
+    /// (<c>WordScanner.CheckCancelToken</c> reads it while scanning) instead of
+    /// only being checked between files: an abandoned walk of a large subtree
+    /// stops within a few tokens rather than finishing a tree nobody will read.
+    /// </para>
+    /// <para>
+    /// Guarded by <see cref="_hierarchyWalkLock"/> rather than being a field
+    /// read across threads: the message loop starts walks while a background
+    /// task finishes them.
+    /// </para>
+    /// </remarks>
+    private System.Threading.CancellationTokenSource? _hierarchyWalkCancellation;
+    private readonly object _hierarchyWalkLock = new();
+
+    /// <summary>
+    /// Where a hierarchy walk starts: the file the user clicked, plus the chain
+    /// of instance names that led to the node.
+    /// </summary>
+    /// <remarks>
+    /// The same addressing the tree itself uses (<c>parentUri</c> plus
+    /// <c>instancePathSegments</c>), so the walk resolves the node exactly the
+    /// way the listing does and cannot end up on a different one.
+    /// </remarks>
+    internal sealed class HierarchyWalkRoot
+    {
+        /// <summary>
+        /// URI of the file the instance chain starts at: the file the expansion
+        /// request was made on, which is the chain's base - not the immediate
+        /// parent of the deepest node.
+        /// </summary>
+        public required string Uri { get; init; }
+
+        /// <summary>
+        /// Instance names below <see cref="Uri"/>. Empty means "the file's own
+        /// first level", which is the case for a file node click.
+        /// </summary>
+        public IReadOnlyList<string> InstancePath { get; init; } = Array.Empty<string>();
+    }
+
+    /// <summary>
+    /// Starts the background walk that parses the instance tree below the node
+    /// the user just clicked, cancelling any walk still running.
+    /// </summary>
+    /// <param name="root">
+    /// The node whose subtree is walked: the file the click resolved to, with
+    /// the chain of instance names below it.
+    /// </param>
+    /// <remarks>
+    /// <para>
+    /// <b>Why a walk exists.</b> The hierarchy's first load index-parses every
+    /// file (names only, bodies skipped), so the tree shows what each file
+    /// declares and nothing deeper. Clicking a node is the point where the user
+    /// asked for its children, so that is when the bodies are parsed: the
+    /// click's own parse covers one level, and this fills in everything below
+    /// it in the background.
+    /// </para>
+    /// <para>
+    /// <b>Why only one.</b> Two walks would parse the same modules twice and
+    /// race on the shared name spaces, and the older one's tree is already
+    /// stale. Starting a walk therefore cancels the previous one first, which
+    /// also makes a user who clicks along a tree cheap: each click abandons the
+    /// walk it superseded.
+    /// </para>
+    /// <para>
+    /// The walk announces each level as it lands
+    /// (<see cref="SystemVerilogCore.Data.VerilogItem.PresentationChanged"/>),
+    /// so the client redraws what became known instead of waiting for the whole
+    /// subtree.
+    /// </para>
+    /// </remarks>
+    /// <summary>
+    /// Whether the background hierarchy walk may run. Turned on by the LSP
+    /// host once a real client session is up.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why it is opt-in.</b> The walk parses the design below a clicked node
+    /// in the background, so it mutates parse results while other queries read
+    /// them. That is exactly right for a client that redraws as the levels
+    /// land, and exactly wrong for a host that is asserting on a fixed parse
+    /// result (the test suite, a one-shot command-line run), where it would only
+    /// introduce races.
+    /// </para>
+    /// <para>
+    /// Nothing is lost by leaving it off: the walk only fills in levels EARLIER
+    /// than the user would otherwise reach them. Every level is still parsed on
+    /// demand when it is expanded
+    /// (<see cref="InMemoryFile.GetHierarchyChildren"/>).
+    /// </para>
+    /// </remarks>
+    internal bool BackgroundHierarchyWalkEnabled { get; set; }
+
+    internal void StartHierarchyWalk(HierarchyWalkRoot root)
+    {
+        if (!BackgroundHierarchyWalkEnabled) return;
+
+        System.Threading.CancellationTokenSource cancellation;
+        lock (_hierarchyWalkLock)
+        {
+            _hierarchyWalkCancellation?.Cancel();
+            _hierarchyWalkCancellation?.Dispose();
+            cancellation = new System.Threading.CancellationTokenSource();
+            _hierarchyWalkCancellation = cancellation;
+        }
+
+        System.Threading.CancellationToken token = cancellation.Token;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                WalkHierarchy(root, token);
+            }
+            catch (OperationCanceledException)
+            {
+                // superseded by a newer walk (or by an edit): nothing to report
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"rtl/hierarchy: walk failed for {root.Uri}: {ex.Message}");
+            }
+            finally
+            {
+                lock (_hierarchyWalkLock)
+                {
+                    if (ReferenceEquals(_hierarchyWalkCancellation, cancellation))
+                    {
+                        _hierarchyWalkCancellation = null;
+                    }
+                }
+                cancellation.Dispose();
+            }
+        }, token);
+    }
+
+    /// <summary>
+    /// The loaded file with <paramref name="uri"/>, from whichever project
+    /// holds it, or null.
+    /// </summary>
+    private InMemoryFile? FindFileByUri(string? uri)
+    {
+        if (string.IsNullOrEmpty(uri)) return null;
+        foreach (InMemoryProject project in _projects.Values)
+        {
+            if (project.FindFile(uri) is InMemoryFile file) return file;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Stops the running hierarchy walk, if any.
+    /// </summary>
+    /// <remarks>
+    /// Called when an edit makes the walked tree stale: the walk's parse results
+    /// describe the previous text, so finishing it would only publish stale
+    /// nodes.
+    /// </remarks>
+    internal void CancelHierarchyWalk()
+    {
+        lock (_hierarchyWalkLock)
+        {
+            _hierarchyWalkCancellation?.Cancel();
+            _hierarchyWalkCancellation?.Dispose();
+            _hierarchyWalkCancellation = null;
+        }
+    }
+
+    /// <summary>
+    /// Parses the instance tree below <paramref name="root"/>, depth first.
+    /// </summary>
+    /// <remarks>
+    /// Every level is materialised through the same builder the listing uses
+    /// (<c>InMemoryFile.GetTreeNodeChildren</c>), so the walk fills in exactly
+    /// the nodes the tree would show - it does not invent a second traversal.
+    /// </remarks>
+    private void WalkHierarchy(HierarchyWalkRoot root, System.Threading.CancellationToken token)
+    {
+        InMemoryFile? file = FindFileByUri(root.Uri);
+        if (file == null) return;
+
+        // The file itself needs its bodies before anything below it exists: an
+        // index parse registered the block names and stopped.
+        file.EnsureBuiltForResolve();
+        token.ThrowIfCancellationRequested();
+
+        IVerilogTreeNode current = file.CreateTreeNode();
+        foreach (string segment in root.InstancePath)
+        {
+            token.ThrowIfCancellationRequested();
+            IVerilogTreeNode? next = null;
+            foreach (IVerilogTreeNode candidate in file.GetTreeNodeChildrenPublic(current))
+            {
+                if (string.Equals(candidate.Name, segment, StringComparison.Ordinal))
+                {
+                    next = candidate;
+                    break;
+                }
+            }
+            if (next == null) return;   // stale chain: the tree moved under us
+            current = next;
+        }
+
+        WalkBelow(file, current, token);
+    }
+
+    /// <summary>
+    /// Parses every instance reachable below <paramref name="node"/>, announcing
+    /// each level as it becomes known.
+    /// </summary>
+    /// <remarks>
+    /// Depth first, and each instance is parsed BEFORE its children are asked
+    /// for: an instance's children come from its own parameter-overridden parse,
+    /// so a node that has not been parsed has nothing to list.
+    /// </remarks>
+    private static void WalkBelow(
+        InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+
+        IReadOnlyList<IVerilogTreeNode> children = file.GetTreeNodeChildrenPublic(node);
+
+        // The level just landed: let the client draw it while the rest of the
+        // subtree is still being parsed.
+        if (node is SystemVerilogCore.Data.VerilogItem item)
+        {
+            item.NotifyPresentationChanged();
+        }
+
+        foreach (IVerilogTreeNode child in children)
+        {
+            token.ThrowIfCancellationRequested();
+
+            // Only instances nest: an include header and an imported package
+            // are leaves in the tree, so descending into them would parse
+            // nothing and only cost a lookup.
+            if (child.Kind is not (SystemVerilogCore.Tree.VerilogTreeNodeKind.ModuleInstance
+                or SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance))
+            {
+                continue;
+            }
+            WalkBelow(file, child, token);
+        }
+    }
 }
 
 /// <summary>
@@ -1373,6 +1627,21 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private bool _manualSymbols;
     private bool _built;
 
+    /// <summary>
+    /// True when <see cref="_parsedDocument"/> came from an index parse
+    /// (<see cref="SystemVerilogCore.Parsing.VerilogParseMode.LoadParse"/>):
+    /// the building blocks are known but their bodies were skipped.
+    ///
+    /// <para>
+    /// The hierarchy view's first load only needs names, so it parses in that
+    /// mode. Everything that resolves an INSTANCE (cross-file port checks, the
+    /// instance tree, the simulation setup) needs the bodies, and asks for a
+    /// full parse instead; this flag is how those two states are told apart
+    /// without a second parse result slot.
+    /// </para>
+    /// </summary>
+    private volatile bool _indexOnly;
+
     public InMemoryFile(string id, string? absolutePath, bool isSystemVerilog, string text)
         : this(id, absolutePath, isSystemVerilog, text, 0)
     {
@@ -1405,8 +1674,18 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // the dependency unregistered and the Updater dropping the instance.
         lock (_buildLock)
         {
-            if (_built || _manualSymbols) return;
+            if (_manualSymbols) return;
+
+            // An INDEX-only result is not "built" for the purpose of this
+            // method: it knows the building blocks but skipped their bodies, so
+            // anything that asks for real symbols (completion, hover,
+            // definition, an instance tree) has to promote it to a full parse.
+            // Only the hierarchy LISTING avoids that, and it checks
+            // IsIndexOnly before calling here.
+            if (_built && !_indexOnly) return;
+
             _built = true;
+            _indexOnly = false;
             BuildSymbols(_codeDocument.GetText());
         }
     }
@@ -1425,14 +1704,119 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
-    /// Parses this file if it has not been built yet. Used by the hierarchy
-    /// expand path to make sure every instantiated module is registered in the
-    /// project name spaces before the Updater walks the instance tree (an
-    /// unparsed dependency is silently dropped by the Updater).
+    /// Parses this file if it has not been built yet, or when it has only been
+    /// INDEX parsed. Used by the hierarchy expand path to make sure every
+    /// instantiated module is registered in the project name spaces before the
+    /// Updater walks the instance tree (an unparsed dependency is silently
+    /// dropped by the Updater).
     /// </summary>
+    /// <remarks>
+    /// An index parse registers a module's NAME and ports but skips its body,
+    /// so it answers "what does this file declare" and not "what does this
+    /// module instantiate". Walking an instance tree needs the second answer,
+    /// so this promotes the file to a full parse first.
+    /// </remarks>
     internal void EnsureBuiltForResolve()
     {
+        if (!_built || _indexOnly)
+        {
+            Rebuild();
+            return;
+        }
         EnsureBuilt();
+    }
+
+    /// <summary>
+    /// True when this file has only been index parsed, so its building blocks
+    /// are known but their bodies were skipped.
+    /// </summary>
+    internal bool IsIndexOnly => _built && _indexOnly;
+
+    /// <summary>
+    /// Builds the file's building-block index: one header per module /
+    /// interface / package, with the bodies skipped.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This is what the hierarchy view's first load runs for every file in the
+    /// workspace. It answers "which names does this file declare", which is all
+    /// the tree shows until a node is clicked, and costs a header scan instead
+    /// of a full parse per file.
+    /// </para>
+    /// <para>
+    /// A full parse already supersedes it, so an already-parsed file is left
+    /// alone: re-parsing it in the cheaper mode would throw away the bodies a
+    /// previous walk produced.
+    /// </para>
+    /// </remarks>
+    internal void EnsureIndexBuilt()
+    {
+        if (_manualSymbols) return;
+        if (_built) return;
+
+        lock (_buildLock)
+        {
+            if (_built || _manualSymbols) return;
+            _built = true;
+            _indexOnly = true;
+            BuildSymbols(_codeDocument.GetText(), SystemVerilogCore.Parsing.VerilogParseMode.LoadParse);
+        }
+    }
+
+    /// <summary>
+    /// Parses this file fully so its instance tree can be materialised: the
+    /// background walk that fills in the hierarchy below a clicked node.
+    /// </summary>
+    /// <param name="cancellationToken">
+    /// Cancels the walk. A newer walk cancels this one, so an abandoned tree is
+    /// not finished.
+    /// </param>
+    /// <returns>
+    /// True when the walk completed and its result is this file's parse result;
+    /// false when it was cancelled (the previous result is then kept, so no
+    /// reader ever sees a file with no parse at all).
+    /// </returns>
+    internal bool BuildHierarchy(System.Threading.CancellationToken? cancellationToken)
+    {
+        if (_manualSymbols) return false;
+
+        lock (_buildLock)
+        {
+            if (_manualSymbols) return false;
+
+            SystemVerilogCore.Verilog.ParsedDocument? parsed;
+            try
+            {
+                parsed = ParseSystemVerilog(
+                        _codeDocument.GetText(),
+                        SystemVerilogCore.Parsing.VerilogParseMode.HierarchyParse,
+                        cancellationToken)
+                    .GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                // A newer walk (or an edit) took over: keep the previous result
+                // rather than publishing "this file has no parse".
+                return false;
+            }
+
+            if (parsed?.Root == null) return false;
+
+            _allElements.Clear();
+            _byName.Clear();
+            _buildingBlocks.Clear();
+            _members.Clear();
+            lock (_diagnosticsLock) { _diagnostics.Clear(); }
+            _parsedDocument = parsed;
+            _document = null;
+            _built = true;
+            _indexOnly = false;
+            _cachedTokens = null;
+
+            BuildSymbolsFromParsedDocument(parsed, CodeDocumentText);
+            SetDiagnostics(CollectDiagnostics(parsed));
+            return true;
+        }
     }
 
     /// <summary>
@@ -1497,6 +1881,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             lock (_diagnosticsLock) { _diagnostics.Clear(); }
             _document = null;
             _built = false;
+            _indexOnly = false;
             _cachedTokens = null;
         }
     }
@@ -1586,6 +1971,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             lock (_diagnosticsLock) { _diagnostics.Clear(); }
             _document = null;
             _built = false;
+            _indexOnly = false;
             _cachedTokens = null;
 
             // Parse while still holding the lock: releasing it here would let
@@ -1608,6 +1994,16 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     internal bool HasHierarchyChildren()
     {
+        // A file that has only been INDEX parsed declares its blocks but has
+        // skipped their bodies, so its instantiations are genuinely unknown.
+        // Answering "no children" would hide the expand arrow and the user
+        // could never open the level that would parse them, so an index-only
+        // file advertises itself as expandable; expanding it is what parses the
+        // bodies (and a file that turns out to have none simply shows an empty
+        // level, exactly like an unparsed file already does in the directory
+        // listing).
+        if (IsIndexOnly) return true;
+
         EnsureBuilt();
         if (_parsedDocument?.Root == null) return false;
 
@@ -1654,7 +2050,12 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     internal List<HierarchyNodeDescriptor> GetHierarchyChildren(IReadOnlyList<string> instancePath)
     {
-        EnsureBuilt();
+        // Expanding asks for the children of a node in THIS file, so this file's
+        // bodies have to be parsed - an index-only result registered the
+        // building blocks and skipped them, and would list an empty level. It is
+        // one file per expand (not the whole workspace), and the levels BELOW it
+        // are what the background walk fills in.
+        EnsureBuiltForResolve();
         List<HierarchyNodeDescriptor> result = new();
         if (_parsedDocument?.Root == null) return result;
 
@@ -1716,6 +2117,19 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// eagerly.
     /// </para>
     /// </summary>
+    /// <summary>
+    /// <see cref="GetTreeNodeChildren"/> for the core's background hierarchy
+    /// walk.
+    /// </summary>
+    /// <remarks>
+    /// The walk lives on the core (it owns the projects) while the builder and
+    /// the item tree live here, so it needs this one entry point. Routing the
+    /// walk through the same method the listing uses is what keeps the two from
+    /// producing different trees.
+    /// </remarks>
+    internal IReadOnlyList<IVerilogTreeNode> GetTreeNodeChildrenPublic(IVerilogTreeNode node)
+        => GetTreeNodeChildren(node);
+
     private IReadOnlyList<IVerilogTreeNode> GetTreeNodeChildren(IVerilogTreeNode node)
     {
         // The node IS an item of the project's tree (SystemVerilogCore.Data),
@@ -1732,7 +2146,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
 
         try
         {
-            EnsureWorkspaceBuilt();
+            EnsureWorkspaceIndexed();
 
             lock (_hierarchyUpdateSemaphore)
             {
@@ -1979,43 +2393,58 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </para>
     /// </summary>
     /// <summary>
-    /// Builds every workspace file that has not been parsed yet, so the editor's
-    /// Updater can resolve the instantiations of the module being expanded.
-    ///
-    /// <para>
-    /// The Updater silently drops an instantiation whose source module is not
-    /// parsed yet (the DefinitionNameSpace has no entry for it), so expanding a
-    /// file before its dependencies were parsed showed an empty level - which
-    /// happens on a large workspace, where initialize parses in the background
-    /// and the user expands a node before the background pass reaches the
-    /// dependency. Building the remaining files here keeps the level complete.
-    /// </para>
-    ///
-    /// <para>
-    /// Cheap after the first expand: every file is flagged built, so subsequent
-    /// calls are a no-op loop. The parse is synchronous and UI-free.
-    /// </para>
+    /// Builds the building-block index of every workspace file that has none
+    /// yet, so the tree can resolve the module a node instantiates.
     /// </summary>
-    private void EnsureWorkspaceBuilt()
+    /// <remarks>
+    /// <para>
+    /// <b>Index, not bodies.</b> Resolving an instantiation to its declaring
+    /// file only needs that file's building-block NAME to be registered in the
+    /// definition name space, which an index parse provides. Parsing the bodies
+    /// of the whole workspace here - what this used to do - is what made the
+    /// first expand of a large project take minutes; the bodies are parsed when
+    /// they are actually walked (<see cref="StartHierarchyWalk"/>).
+    /// </para>
+    /// <para>
+    /// Cheap after the first call: a file that already has a parse result
+    /// (index or full) is skipped.
+    /// </para>
+    /// </remarks>
+    private void EnsureWorkspaceIndexed()
     {
-        EnsureProjectBuilt(ProjectOwner);
+        EnsureProjectIndexed(ProjectOwner);
     }
 
     /// <summary>
-    /// Builds every file of <paramref name="project"/> that has not been parsed
-    /// yet, so code that resolves cross-file references (the editor's Updater,
-    /// <c>SimulationSetup</c>) sees the whole workspace instead of only the
-    /// documents that happen to be open.
-    ///
-    /// <para>
-    /// <c>initialize</c> only scans the file list; parsing is lazy (and happens
-    /// in the background on a large workspace). A request that walks
-    /// instantiations - the hierarchy tree, the node menu's simulation setup -
-    /// therefore has to finish the parse first, otherwise the dependencies are
-    /// missing from the definition namespace and the collected list is
-    /// incomplete.
-    /// </para>
+    /// Builds the building-block index of every file of
+    /// <paramref name="project"/> that has not been parsed at all yet.
     /// </summary>
+    /// <remarks>
+    /// The index registers each file's module / interface / package names, which
+    /// is what resolving an instantiation to its declaring file needs. A file
+    /// that already has a full parse is left alone: its result is strictly
+    /// better, and re-parsing it in the cheaper mode would discard the bodies.
+    /// </remarks>
+    internal static void EnsureProjectIndexed(InMemoryProject? project)
+    {
+        if (project == null) return;
+        foreach (ISystemVerilogFile file in project.Files)
+        {
+            if (file is InMemoryFile mem) mem.EnsureIndexBuilt();
+        }
+    }
+
+    /// <summary>
+    /// Parses every file of <paramref name="project"/> fully, bodies included,
+    /// so code that resolves cross-file references across the whole workspace
+    /// (<c>SimulationSetup</c>) sees every instantiation.
+    /// </summary>
+    /// <remarks>
+    /// Only the requests that genuinely need the whole design parsed call this;
+    /// the hierarchy tree does not (it walks what it shows, see
+    /// <see cref="StartHierarchyWalk"/>), because doing it there was what made
+    /// the first expand of a large workspace block for minutes.
+    /// </remarks>
     internal static void EnsureProjectBuilt(InMemoryProject? project)
     {
         if (project == null) return;
@@ -2401,10 +2830,26 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// references / outline queries have real data to work with.
     /// </summary>
     private void BuildSymbols(string text)
+        => BuildSymbols(text, SystemVerilogCore.Parsing.VerilogParseMode.BackgroundParse);
+
+    /// <summary>
+    /// Parses <paramref name="text"/> in <paramref name="parseMode"/> and
+    /// materialises its declarations.
+    /// </summary>
+    /// <param name="text">The text to parse.</param>
+    /// <param name="parseMode">
+    /// Why the document is being parsed. An index parse
+    /// (<see cref="SystemVerilogCore.Parsing.VerilogParseMode.LoadParse"/>) stops
+    /// at each building-block header, which is what makes the hierarchy's first
+    /// load cheap; every other caller wants the bodies.
+    /// </param>
+    private void BuildSymbols(
+        string text, SystemVerilogCore.Parsing.VerilogParseMode parseMode)
     {
         // The real parser is async but free of UI dependencies; the query
         // path is synchronous, so block here (no dispatcher => no deadlock).
-        SystemVerilogCore.Verilog.ParsedDocument? parsedDoc = ParseSystemVerilog(text).GetAwaiter().GetResult();
+        SystemVerilogCore.Verilog.ParsedDocument? parsedDoc =
+            ParseSystemVerilog(text, parseMode).GetAwaiter().GetResult();
 
         // There is no fallback: this used to drop into a separate lightweight
         // scanner when the real parser "could not run", but that branch was
@@ -2577,16 +3022,36 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
-    /// Drives the plugin ParseEngine on an in-memory VerilogFile.
+    /// Drives the plugin ParseEngine on an in-memory VerilogFile, parsing the
+    /// whole file.
     /// </summary>
-    private System.Threading.Tasks.Task<SystemVerilogCore.Verilog.ParsedDocument?> ParseSystemVerilog(string text)
+    private System.Threading.Tasks.Task<SystemVerilogCore.Verilog.ParsedDocument?> ParseSystemVerilog(
+        string text)
+        => ParseSystemVerilog(text, SystemVerilogCore.Parsing.VerilogParseMode.BackgroundParse);
+
+    /// <summary>
+    /// Drives the plugin ParseEngine on an in-memory VerilogFile, in
+    /// <paramref name="parseMode"/>.
+    /// </summary>
+    /// <param name="text">The text to parse.</param>
+    /// <param name="parseMode">
+    /// Why the document is being parsed. <c>LoadParse</c> builds only the
+    /// building-block index (the hierarchy's first load); <c>HierarchyParse</c>
+    /// and <c>BackgroundParse</c> parse the bodies, which is what an instance
+    /// tree needs.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the parse, or null.</param>
+    private System.Threading.Tasks.Task<SystemVerilogCore.Verilog.ParsedDocument?> ParseSystemVerilog(
+        string text,
+        SystemVerilogCore.Parsing.VerilogParseMode parseMode,
+        System.Threading.CancellationToken? cancellationToken = null)
     {
         // The file argument is this host: it holds the buffer, the parse result
         // and the instance table, and the project's item tree is its own
         // (RegisterItemTreeEntry), so the parser reaches all of it through the
         // contracts. No plugin-side file is involved.
         return SystemVerilogCore.Parsing.ParseEngine.ParseSystemVerilogAsync(
-            text, this, null, _codeDocument);
+            text, this, cancellationToken, _codeDocument, parseMode);
     }
 
     /// <summary>
@@ -2789,6 +3254,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             _parsedDocument = parsed;
             _document = null;
             _built = true;
+            _indexOnly = false;
             _cachedTokens = null;
         }
         BuildSymbolsFromParsedDocument(parsed, CodeDocumentText);

@@ -393,7 +393,13 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// The loaded file with <paramref name="uri"/>, from whichever project
     /// holds it, or null.
     /// </summary>
-    private InMemoryFile? FindFileByUri(string? uri)
+    /// <remarks>
+    /// A file can be addressed from OUTSIDE its own project: an instance opened
+    /// through <c>// @project &lt;name&gt;</c> carries the instantiating file's
+    /// URI as its <c>parentUri</c>, and that file lives in the other project.
+    /// Resolving the instance therefore has to look across every project.
+    /// </remarks>
+    internal InMemoryFile? FindFileByUri(string? uri)
     {
         if (string.IsNullOrEmpty(uri)) return null;
         foreach (InMemoryProject project in _projects.Values)
@@ -866,6 +872,16 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// (tests), in which case notifications are simply dropped.
     /// </summary>
     private readonly InMemorySystemVerilogCore? _owner;
+
+    /// <summary>
+    /// The core that owns this project, or null for a standalone project.
+    /// </summary>
+    /// <remarks>
+    /// Needed to reach a file that lives in ANOTHER project: a
+    /// <c>// @project &lt;name&gt;</c> instance is addressed by the
+    /// instantiating file's URI, and that file belongs to the other project.
+    /// </remarks>
+    internal InMemorySystemVerilogCore? Core => _owner;
 
     public InMemoryProject(string id) : this(id, null) { }
 
@@ -2983,6 +2999,30 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private SystemVerilogCore.Verilog.ParsedDocument? _parsedDocument;
 
     /// <summary>
+    /// What this file lists in the instance tree right now, as a comparable
+    /// string (<see cref="SystemVerilogCore.Tree.VerilogTreeShape"/>).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A re-parse runs on <b>every edit</b>, but only a changed instance list
+    /// makes the RTL Hierarchy stale: typing inside a statement, renaming a
+    /// signal or re-flowing a port connection leaves the tree identical.
+    /// Comparing this string before and after a re-parse is what keeps those
+    /// edits from making the client re-fetch the whole expanded tree per
+    /// keystroke.
+    /// </para>
+    /// <para>
+    /// Read straight off <see cref="_parsedDocument"/>, <b>not</b> through
+    /// <see cref="ParsedDocument"/>: the getter forces a parse
+    /// (<see cref="EnsureBuilt"/>), and asking for the shape must never be what
+    /// parses a file. An unparsed file has an empty shape, which is also what a
+    /// parsed-but-empty one has - both list no instances, so they compare equal.
+    /// </para>
+    /// </remarks>
+    internal string TreeShape =>
+        SystemVerilogCore.Tree.VerilogTreeShape.DescribeFileChildren(_parsedDocument);
+
+    /// <summary>
     /// The version of the current buffer: the client's <c>didChange</c> version,
     /// so it tracks the editor's document version (see <see cref="SetText"/>).
     /// Cached parse results compare against it to tell fresh from stale.
@@ -3171,10 +3211,28 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// <summary>
     /// The in-memory file a document URI addresses, or null.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Searched across EVERY project, not just this file's own. An instance
+    /// opened through <c>// @project &lt;name&gt;</c> is addressed by a
+    /// <c>parentUri</c> that names the file the INSTANTIATION is written in -
+    /// and that file belongs to the OTHER project. A project-local lookup found
+    /// nothing, so <see cref="ParseAndApplyInstance"/> bailed out and the caller
+    /// fell back to a plain file parse: the parameter overrides were silently
+    /// dropped on the first edit (the code then showed the DECLARED parameter
+    /// values and, on save, the instance tree below the module disappeared
+    /// because the plain parse knows the building blocks but no instances).
+    /// </para>
+    /// <para>
+    /// The URIs are unique across projects (they are absolute file URIs, or the
+    /// host's own document ids), so the first match is the right one.
+    /// </para>
+    /// </remarks>
     private InMemoryFile? GetFileForUri(string? uri)
     {
         if (string.IsNullOrEmpty(uri)) return null;
-        return ProjectOwner?.FindFile(uri) as InMemoryFile;
+        if (ProjectOwner?.FindFile(uri) is InMemoryFile own) return own;
+        return ProjectOwner?.Core?.FindFileByUri(uri);
     }
 
     /// <summary>

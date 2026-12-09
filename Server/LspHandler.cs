@@ -1175,6 +1175,13 @@ public sealed partial class LspHandler
         // parsing the PREVIOUS text, so letting it finish would publish nodes
         // for code that no longer exists. The next click starts a fresh one.
         _core.CancelHierarchyWalk();
+
+        // What the tree showed for this file BEFORE the edit, so the re-parse
+        // below can tell a structural edit (an instance added / removed /
+        // renamed) from one that only touched a statement. See the push at the
+        // end of this method.
+        string shapeBefore = file.TreeShape;
+
         // Re-parse so the first query after an edit sees real-parser results.
         //
         // If the document is open AS AN INSTANCE (the user clicked it in the RTL
@@ -1192,6 +1199,22 @@ public sealed partial class LspHandler
             file.Rebuild();
         }
         PushDiagnostics(project, uri);
+
+        // The parse just completed, so the instance list is now known for the
+        // edited text. If it differs from what the tree was last drawn from,
+        // the RTL Hierarchy is stale - the user added or removed an
+        // instantiation and the nodes below this module must follow. Push the
+        // invalidation so the client redraws without waiting for a click or a
+        // save.
+        //
+        // Guarded by the shape, not pushed unconditionally: didChange arrives
+        // once per keystroke, and a redraw makes the client re-fetch every
+        // expanded node. An edit that leaves the instance list alone (a
+        // statement, a comment, a port connection) therefore pushes nothing.
+        if (!string.Equals(shapeBefore, file.TreeShape, StringComparison.Ordinal))
+        {
+            PushHierarchyInvalidated("didChange");
+        }
     }
 
     /// <summary>

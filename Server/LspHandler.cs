@@ -238,6 +238,7 @@ public sealed partial class LspHandler
     /// ignores it.
     /// </para>
     /// </remarks>
+
     private void ReadHoverHtmlCapability(JsonElement parameters)
     {
         if (!parameters.TryGetProperty("capabilities", out var capabilities)) return;
@@ -1618,6 +1619,22 @@ public sealed partial class LspHandler
         {
             content += "\n\n" + inMemoryElement.Detail;
         }
+
+        // The label is coloured by the renderer chosen above; this method only
+        // decides the FORM (fence vs inline HTML). Inline HTML keeps its colours
+        // because the host builds the MarkdownString with supportHtml = true,
+        // and only `color` / `background-color` (6-digit hex) survive the
+        // sanitizer - `class` and other properties are removed by design
+        // (microsoft/vscode#121497).
+
+
+
+
+
+        //
+
+
+
 
         return new Hover
         {

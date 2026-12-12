@@ -48,16 +48,18 @@ public sealed class LspServerOptions
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The fence lets a TextMate grammar re-derive colours from the TEXT, which
-    /// only works where the text identifies the colour; the HTML form carries the
-    /// palette index the parser recorded, so every run is exact.
+    /// <b>Off by default, and it does not currently colour anything.</b> VS
+    /// Code's markdown sanitizer strips <c>style</c> / <c>class</c> even when the
+    /// markdown is trusted, so the spans lose their colour and the label renders
+    /// as flat text - strictly worse than the fence, which a TextMate grammar
+    /// does colour.
     /// </para>
     /// <para>
-    /// <b>Off by default.</b> Inline colours need the host to mark the markdown
-    /// trusted, and a label contains file content (signal names, comments), so a
-    /// crafted source file would otherwise be able to inject markup into a
-    /// trusted hover. The client turns this on only when the user asked for it;
-    /// see <c>systemverilogLsp.hoverHtml</c>.
+    /// The form is kept because it is the only shape that could carry the
+    /// parser's exact palette (the grammar has to re-derive colours from the
+    /// text), so it is the thing to revisit if VS Code ever allows inline
+    /// styling in a hover. Its rendering is exercised by tests so the server side
+    /// stays correct in the meantime.
     /// </para>
     /// </remarks>
     public bool HoverHtml { get; set; }

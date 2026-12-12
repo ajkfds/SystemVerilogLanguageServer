@@ -44,6 +44,25 @@ public sealed class LspServerOptions
     public int MaxEagerParseFiles { get; set; } = 200;
 
     /// <summary>
+    /// Render hovers as inline-coloured HTML instead of a fenced code block.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The fence lets a TextMate grammar re-derive colours from the TEXT, which
+    /// only works where the text identifies the colour; the HTML form carries the
+    /// palette index the parser recorded, so every run is exact.
+    /// </para>
+    /// <para>
+    /// <b>Off by default.</b> Inline colours need the host to mark the markdown
+    /// trusted, and a label contains file content (signal names, comments), so a
+    /// crafted source file would otherwise be able to inject markup into a
+    /// trusted hover. The client turns this on only when the user asked for it;
+    /// see <c>systemverilogLsp.hoverHtml</c>.
+    /// </para>
+    /// </remarks>
+    public bool HoverHtml { get; set; }
+
+    /// <summary>
     /// Name reported in the <c>initialize</c> result's <c>serverInfo</c>. A
     /// wrapper reports its own name so the client log says which binary is
     /// actually answering.

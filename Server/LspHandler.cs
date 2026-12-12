@@ -221,9 +221,37 @@ public sealed partial class LspHandler
 
     // ---------------------- initialize / lifecycle ----------------------
 
+    /// <summary>
+    /// Reads <c>capabilities.experimental.rtlHoverHtml</c> from the initialize
+    /// request into <see cref="LspServerOptions.HoverHtml"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The client is the only side that knows whether it will mark the markdown
+    /// trusted (a user setting), so it states the choice here rather than the
+    /// server guessing. A client that says nothing keeps the fenced form, which
+    /// needs no trust.
+    /// </para>
+    /// <para>
+    /// <c>experimental</c> is the standard place for a vendor extension in
+    /// <c>ClientCapabilities</c>: it needs no new protocol and an older server
+    /// ignores it.
+    /// </para>
+    /// </remarks>
+    private void ReadHoverHtmlCapability(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("capabilities", out var capabilities)) return;
+        if (!capabilities.TryGetProperty("experimental", out var experimental)) return;
+        if (!experimental.TryGetProperty("rtlHoverHtml", out var flag)) return;
+        if (flag.ValueKind != JsonValueKind.True && flag.ValueKind != JsonValueKind.False) return;
+
+        Options.HoverHtml = flag.GetBoolean();
+    }
+
     private object? HandleInitialize(JsonElement parameters, CancellationToken cancellationToken)
     {
         CollectWorkspaceRoots(parameters);
+        ReadHoverHtmlCapability(parameters);
         // A failure while preparing the workspace must never fail the
         // initialize handshake: the client would drop the session and the RTL
         // hierarchy view would stay empty forever. Answer with capabilities and
@@ -1541,11 +1569,25 @@ public sealed partial class LspHandler
         // position, its label is the richer one - use it, and keep the hint for
         // the messages and for "is there anything here at all".
         ISystemVerilogNamedElement? def = GetOrCreateProjectForUri(file.Id).FindDefinition(file, index);
+
+        // The label is rendered in ONE of two forms:
+        //   fence  - markdown code block; colours re-derived by a TextMate
+        //            grammar from the text (works where the text identifies the
+        //            colour, guesses where it does not);
+        //   html   - inline spans carrying the palette index the parser recorded,
+        //            so every run is exact.
+        // The client decides which it can show: HTML needs supportHtml +
+        // isTrusted, because the markdown sanitizer strips style otherwise.
+        // Sending the choice from the client keeps one switch for it.
+        bool wantHtml = Options.HoverHtml;
         string? labelBlock = def is InMemoryElement sourceElement
-            ? SystemVerilogCore.Documents.ElementLabelReader.BuildLabelMarkdown(sourceElement.Source)
+            ? (wantHtml
+                ? SystemVerilogCore.Documents.VerilogLabelHtml.ToHtml(
+                    SystemVerilogCore.Documents.ElementLabelReader.BuildLabel(sourceElement.Source))
+                : SystemVerilogCore.Documents.ElementLabelReader.BuildLabelMarkdown(sourceElement.Source))
             : null;
 
-        string? content = SystemVerilogCore.Documents.HintContentReader.ToMarkdown(hint, labelBlock);
+        string? content = SystemVerilogCore.Documents.HintContentReader.ToMarkdown(hint, labelBlock, wantHtml);
 
         // A BUILDING BLOCK name has no hint label: the parser's hint path
         // resolves identifiers (data objects, functions, typedefs, macros), and
@@ -1555,8 +1597,10 @@ public sealed partial class LspHandler
         if (content == null)
         {
             if (def == null) return null;
-            content = labelBlock
-                ?? SystemVerilogCore.Documents.ElementLabelReader.BuildSignatureMarkdown(def);
+            content = labelBlock ?? (wantHtml
+                ? SystemVerilogCore.Documents.VerilogLabelHtml.ToHtml(
+                    SystemVerilogCore.Documents.ElementLabelReader.BuildSignatureLabel(def))
+                : SystemVerilogCore.Documents.ElementLabelReader.BuildSignatureMarkdown(def));
             if (content == null) return null;
         }
 

@@ -1504,34 +1504,73 @@ public sealed partial class LspHandler
         };
     }
 
+    /// <summary>
+    /// The mouse-over popup, built from the parser's hint content
+    /// (<see cref="SystemVerilogCore.Verilog.ParsedDocument.GetHintContent"/>).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the hint path and not the symbol table.</b> The parser answers
+    /// "what is under this offset" by running a <b>small partial parse</b> of
+    /// the line (<c>getPopupTarget</c>), so the answer does not depend on the
+    /// file's element table being complete - it is not while an edit is being
+    /// applied, or for a file the host has only index-parsed. The hint is also
+    /// what the desktop editor's popup shows, so both hosts describe the same
+    /// position the same way, and it carries the parser's <b>messages</b> at
+    /// that position (a warning under the mouse is reported without opening the
+    /// Problems pane).
+    /// </para>
+    /// <para>
+    /// The <c>Detail</c> line ("type: logic [7:0]", "ports: ...") is appended
+    /// from the element the hint resolved to. It is extra information the hint
+    /// does not carry, and only exists for an element the symbol table knows.
+    /// </para>
+    /// </remarks>
     private object? HandleHover(JsonElement parameters, CancellationToken cancellationToken)
     {
         if (!TryGetFileAndIndex(parameters, out var file, out int index)) return null;
-        InMemoryProject project = GetOrCreateProjectForUri(file.Id);
-        ISystemVerilogNamedElement? def = project.FindDefinition(file, index);
-        if (def == null) return null;
+        if (file is not InMemoryFile mem) return null;
 
-        // The signature block is the parser's own declaration label, rendered
-        // as a fenced code block. That is the only way a hover can be coloured:
-        // VS Code's markdown sanitizer allows no style / class attribute, so
-        // the colours come from the TextMate grammar of the fence language
-        // (the extension contributes one built from the same palette).
-        // HoverContent keeps the overall layout (definition path + detail) in
-        // one place for both hosts.
+        // The popup is built from the parser's hint content: the messages at
+        // the position, then the element's own declaration label.
+        SystemVerilogCore.Documents.VerilogHintContent? hint = mem.GetHintContentAt(index);
+
+        // The hint's label comes from a one-line probe, so it cannot carry what
+        // the enclosing parse recorded about the element (a `// @sync:clk`
+        // annotation line). When the file's own parse resolved the same
+        // position, its label is the richer one - use it, and keep the hint for
+        // the messages and for "is there anything here at all".
+        ISystemVerilogNamedElement? def = GetOrCreateProjectForUri(file.Id).FindDefinition(file, index);
         string? labelBlock = def is InMemoryElement sourceElement
             ? SystemVerilogCore.Documents.ElementLabelReader.BuildLabelMarkdown(sourceElement.Source)
             : null;
 
-        // Elements without a parser label (building blocks, lightweight
-        // scanner symbols) still get the same fence so every hover is coloured
-        // by the same grammar; HoverContent supplies the wording.
-        labelBlock ??= SystemVerilogCore.Documents.ElementLabelReader.BuildSignatureMarkdown(def);
+        string? content = SystemVerilogCore.Documents.HintContentReader.ToMarkdown(hint, labelBlock);
 
-        string? content = HoverContent.Build(def, labelBlock);
-        if (content == null) return null;
+        // A BUILDING BLOCK name has no hint label: the parser's hint path
+        // resolves identifiers (data objects, functions, typedefs, macros), and
+        // a module / interface name is a declaration, not a reference. Those
+        // keep the symbol-table signature the hover has always shown - in the
+        // same fence, so every hover is coloured by the same grammar.
+        if (content == null)
+        {
+            if (def == null) return null;
+            content = labelBlock
+                ?? SystemVerilogCore.Documents.ElementLabelReader.BuildSignatureMarkdown(def);
+            if (content == null) return null;
+        }
 
-        if (def is InMemoryElement inMemoryElement
-            && !string.IsNullOrEmpty(inMemoryElement.Detail))
+        // The range covers the word under the mouse, so the client highlights
+        // what the popup is about.
+        SystemVerilogRange? range = null;
+        if (file.CodeDocument.TryGetWord(index, out int wordStart, out int wordLength))
+        {
+            range = new SystemVerilogRange(wordStart, wordLength);
+        }
+
+        // Extra detail from the resolved element (type / bit width / ports).
+        // The hint carries the label but not this trailer.
+        if (def is InMemoryElement { Detail.Length: > 0 } inMemoryElement)
         {
             content += "\n\n" + inMemoryElement.Detail;
         }
@@ -1543,7 +1582,7 @@ public sealed partial class LspHandler
                 Kind = "markdown",
                 Value = content,
             },
-            Range = def.DefinitionRange is { } r ? ToLspRange(file, r) : null,
+            Range = range is { } r ? ToLspRange(file, r) : null,
         };
     }
 

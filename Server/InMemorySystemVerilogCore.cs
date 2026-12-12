@@ -3044,6 +3044,28 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
+    /// What a mouse-over popup at <paramref name="index"/> should show, from
+    /// <c>ParsedDocument.GetHintContent</c>, or null when there is nothing.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Goes through <see cref="ParsedDocument"/> so an unparsed file is built
+    /// first: <c>didOpen</c> only registers the buffer, so the first hover over
+    /// a freshly opened file would otherwise have no parse result to ask. This
+    /// is the file's own build lock, not a name-space lock, so it cannot
+    /// re-enter the parser the way a name-space lookup can.
+    /// </para>
+    /// <para>
+    /// The hint itself is then answered by the parser's <b>small partial parse
+    /// of the line</b> (<c>getPopupTarget</c>), which is what makes the popup
+    /// describe the position under the mouse even when the file's element table
+    /// does not cover it.
+    /// </para>
+    /// </remarks>
+    internal SystemVerilogCore.Documents.VerilogHintContent? GetHintContentAt(int index) =>
+        SystemVerilogCore.Documents.HintContentReader.ReadAt(ParsedDocument, index);
+
+    /// <summary>
     /// The tree node's parse result: the same object as
     /// <see cref="ParsedDocument"/>, so the item tree and the buffer cannot
     /// disagree about what was parsed.

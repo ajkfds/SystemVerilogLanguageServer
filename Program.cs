@@ -51,18 +51,6 @@ internal static class Program
             return;
         }
 
-        // Generates (or verifies) the TextMate grammar the extension uses to
-        // colour hover code blocks. The colours and words come from the plugin,
-        // so the VS Code hover cannot drift from the editor's mouse-over hint.
-        if (args.Length > 0
-            && (args[0] == "--write-hover-grammar" || args[0] == "--check-hover-grammar"))
-        {
-            Environment.ExitCode = LspManifestTools.RunHoverGrammar(
-                args.Length > 1 ? args[1] : null,
-                write: args[0] == "--write-hover-grammar");
-            return;
-        }
-
         // Prints the manifest as standalone JSON (diagnostics only; the
         // committed package.json is written by --write-hierarchy-menu-manifest).
         if (args.Length > 0 && args[0] == "--hierarchy-menu-manifest")

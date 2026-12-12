@@ -44,27 +44,6 @@ public sealed class LspServerOptions
     public int MaxEagerParseFiles { get; set; } = 200;
 
     /// <summary>
-    /// Render hovers as inline-coloured HTML instead of a fenced code block.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// <b>Off by default, and it does not currently colour anything.</b> VS
-    /// Code's markdown sanitizer strips <c>style</c> / <c>class</c> even when the
-    /// markdown is trusted, so the spans lose their colour and the label renders
-    /// as flat text - strictly worse than the fence, which a TextMate grammar
-    /// does colour.
-    /// </para>
-    /// <para>
-    /// The form is kept because it is the only shape that could carry the
-    /// parser's exact palette (the grammar has to re-derive colours from the
-    /// text), so it is the thing to revisit if VS Code ever allows inline
-    /// styling in a hover. Its rendering is exercised by tests so the server side
-    /// stays correct in the meantime.
-    /// </para>
-    /// </remarks>
-    public bool HoverHtml { get; set; }
-
-    /// <summary>
     /// Name reported in the <c>initialize</c> result's <c>serverInfo</c>. A
     /// wrapper reports its own name so the client log says which binary is
     /// actually answering.

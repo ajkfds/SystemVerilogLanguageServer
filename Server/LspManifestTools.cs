@@ -5,9 +5,8 @@ namespace SystemVerilogLanguageServer.Server;
 
 /// <summary>
 /// The generator commands (<c>--write-hierarchy-menu-manifest</c>,
-/// <c>--check-hierarchy-menu-manifest</c>, <c>--write-hover-grammar</c>,
-/// <c>--check-hover-grammar</c>, <c>--hierarchy-menu-manifest</c>), as library
-/// entry points.
+/// <c>--check-hierarchy-menu-manifest</c>, <c>--hierarchy-menu-manifest</c>), as
+/// library entry points.
 ///
 /// <para>
 /// <b>Why this was extracted.</b> These commands are how a C#-defined menu row
@@ -18,6 +17,12 @@ namespace SystemVerilogLanguageServer.Server;
 /// rows are missing from the native menu and nothing reports it. Keeping the
 /// implementation here (rather than in <c>Program.cs</c>) lets both binaries
 /// share it.
+/// </para>
+///
+/// <para>
+/// The hover-grammar commands used to live here too. They generated the TextMate
+/// grammar that coloured a fenced hover block; the hover is inline HTML now, so
+/// the grammar and its generator are gone.
 /// </para>
 /// </summary>
 public static class LspManifestTools
@@ -104,37 +109,6 @@ public static class LspManifestTools
             return Failure;
         }
 
-        return Success;
-    }
-
-    /// <summary>
-    /// Writes (or verifies) the hover TextMate grammar under
-    /// <paramref name="extensionRoot"/>.
-    /// </summary>
-    /// <returns>A process exit code.</returns>
-    public static int RunHoverGrammar(string? extensionRoot, bool write)
-    {
-        if (string.IsNullOrEmpty(extensionRoot))
-        {
-            Console.Error.WriteLine(
-                "usage: " + (write ? "--write-hover-grammar" : "--check-hover-grammar") +
-                " <path to the extension folder>");
-            return UsageError;
-        }
-
-        SystemVerilogCore.Documents.HoverGrammarResult grammar =
-            SystemVerilogCore.Documents.HoverGrammar.Write(extensionRoot, write);
-        if (grammar.Failed)
-        {
-            Console.Error.WriteLine("[ERROR] " + grammar.Message);
-            return Failure;
-        }
-        Console.Out.WriteLine("[ok] " + grammar.Message);
-        if (grammar.Changed && write)
-        {
-            Console.Out.WriteLine(
-                "     Reload the VS Code window (or rebuild the .vsix) to pick it up.");
-        }
         return Success;
     }
 

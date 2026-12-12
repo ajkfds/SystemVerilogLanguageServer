@@ -239,20 +239,9 @@ public sealed partial class LspHandler
     /// </para>
     /// </remarks>
 
-    private void ReadHoverHtmlCapability(JsonElement parameters)
-    {
-        if (!parameters.TryGetProperty("capabilities", out var capabilities)) return;
-        if (!capabilities.TryGetProperty("experimental", out var experimental)) return;
-        if (!experimental.TryGetProperty("rtlHoverHtml", out var flag)) return;
-        if (flag.ValueKind != JsonValueKind.True && flag.ValueKind != JsonValueKind.False) return;
-
-        Options.HoverHtml = flag.GetBoolean();
-    }
-
     private object? HandleInitialize(JsonElement parameters, CancellationToken cancellationToken)
     {
         CollectWorkspaceRoots(parameters);
-        ReadHoverHtmlCapability(parameters);
         // A failure while preparing the workspace must never fail the
         // initialize handshake: the client would drop the session and the RTL
         // hierarchy view would stay empty forever. Answer with capabilities and
@@ -1580,15 +1569,16 @@ public sealed partial class LspHandler
         // The client decides which it can show: HTML needs supportHtml +
         // isTrusted, because the markdown sanitizer strips style otherwise.
         // Sending the choice from the client keeps one switch for it.
-        bool wantHtml = Options.HoverHtml;
+        // One form only: inline HTML carrying the palette index the parser
+        // recorded, so every run is exact. The fenced alternative needed a
+        // generated TextMate grammar to re-derive colours from the text, and it
+        // could not tell a net from a register; it is gone.
         string? labelBlock = def is InMemoryElement sourceElement
-            ? (wantHtml
-                ? SystemVerilogCore.Documents.VerilogLabelHtml.ToHtml(
-                    SystemVerilogCore.Documents.ElementLabelReader.BuildLabel(sourceElement.Source))
-                : SystemVerilogCore.Documents.ElementLabelReader.BuildLabelMarkdown(sourceElement.Source))
+            ? SystemVerilogCore.Documents.VerilogLabelHtml.ToHtml(
+                SystemVerilogCore.Documents.ElementLabelReader.BuildLabel(sourceElement.Source))
             : null;
 
-        string? content = SystemVerilogCore.Documents.HintContentReader.ToMarkdown(hint, labelBlock, wantHtml);
+        string? content = SystemVerilogCore.Documents.HintContentReader.ToMarkdown(hint, labelBlock, html: true);
 
         // A BUILDING BLOCK name has no hint label: the parser's hint path
         // resolves identifiers (data objects, functions, typedefs, macros), and
@@ -1598,10 +1588,8 @@ public sealed partial class LspHandler
         if (content == null)
         {
             if (def == null) return null;
-            content = labelBlock ?? (wantHtml
-                ? SystemVerilogCore.Documents.VerilogLabelHtml.ToHtml(
-                    SystemVerilogCore.Documents.ElementLabelReader.BuildSignatureLabel(def))
-                : SystemVerilogCore.Documents.ElementLabelReader.BuildSignatureMarkdown(def));
+            content = labelBlock ?? SystemVerilogCore.Documents.VerilogLabelHtml.ToHtml(
+                SystemVerilogCore.Documents.ElementLabelReader.BuildSignatureLabel(def));
             if (content == null) return null;
         }
 

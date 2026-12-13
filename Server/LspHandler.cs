@@ -1558,6 +1558,21 @@ public sealed partial class LspHandler
 
         string? content = SystemVerilogCore.Documents.HintContentReader.ToMarkdown(hint, labelBlock);
 
+        // The INPUT ASSISTANCE the editor shows while the caret sits in an
+        // argument list ("input [7:0] DATA_I") is merged in here, in colour.
+        //
+        // It used to be a separate `textDocument/signatureHelp` popup, which is
+        // monochrome: the LSP's SignatureInformation.label is plain text, so the
+        // palette runs the parser records cannot be drawn. The parser hands the
+        // hint over as a VerilogLabel (text runs plus palette indices), so the
+        // hover - which renders inline HTML - can show it coloured. Merging also
+        // removes the fight the two popups had over one screen area.
+        string? hintBlock = BuildSignatureHintBlock(mem, index);
+        if (hintBlock != null)
+        {
+            content = content == null ? hintBlock : content + "\n\n" + hintBlock;
+        }
+
         // A BUILDING BLOCK name has no hint label: the parser's hint path
         // resolves identifiers (data objects, functions, typedefs, macros), and
         // a module / interface name is a declaration, not a reference. Those
@@ -1600,6 +1615,45 @@ public sealed partial class LspHandler
             },
             Range = range is { } r ? ToLspRange(file, r) : null,
         };
+    }
+
+    /// <summary>
+    /// The argument hint at <paramref name="index"/> (the port / parameter
+    /// label of the argument being typed) as one inline-HTML block, or null
+    /// when the caret is not in an argument list.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This is the SAME data <c>textDocument/signatureHelp</c> answers with, so
+    /// the two features cannot describe the position differently: both call
+    /// <see cref="SystemVerilogCore.Completion.SignatureHelpProvider"/>. The
+    /// difference is only in what a host can draw.
+    /// </para>
+    /// <para>
+    /// <b>Why it is merged into the hover.</b> The standard signature help popup
+    /// is monochrome: <c>SignatureInformation.label</c> is plain text, so the
+    /// palette runs the parser records cannot survive it. The hover is rendered
+    /// from inline HTML, so it keeps them. Merging also means one popup instead
+    /// of two competing for the same screen area.
+    /// </para>
+    /// </remarks>
+    private static string? BuildSignatureHintBlock(InMemoryFile file, int index)
+    {
+        IReadOnlyList<SystemVerilogCore.Documents.VerilogLabel>? labels =
+            file.GetSignatureLabels(index);
+        if (labels == null) return null;
+
+        List<string> blocks = new();
+        foreach (SystemVerilogCore.Documents.VerilogLabel label in labels)
+        {
+            string? html = SystemVerilogCore.Documents.VerilogLabelHtml.ToHtml(label);
+            if (!string.IsNullOrEmpty(html)) blocks.Add(html!);
+        }
+        if (blocks.Count == 0) return null;
+
+        // One hint per paragraph: a single newline inside a markdown paragraph
+        // is rendered as a space, so the hints would run together.
+        return string.Join("\n\n", blocks);
     }
 
     // ---------------------- semantic tokens ----------------------

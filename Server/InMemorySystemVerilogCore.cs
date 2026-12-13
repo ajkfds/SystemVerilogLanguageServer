@@ -2729,6 +2729,25 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
+    /// The same argument hints as <see cref="GetSignatures"/>, but as the
+    /// parser's own <see cref="SystemVerilogCore.Documents.VerilogLabel"/> runs.
+    /// </summary>
+    /// <remarks>
+    /// The LSP's <c>SignatureInformation.label</c> is plain text, so that popup
+    /// cannot be coloured. The hover renders inline HTML and keeps the palette
+    /// colours, so it asks for the labels instead of the flattened strings.
+    /// </remarks>
+    internal IReadOnlyList<SystemVerilogCore.Documents.VerilogLabel>? GetSignatureLabels(int index)
+    {
+        EnsureBuilt();
+        if (_parsedDocument == null) return null;
+        SystemVerilogCore.Documents.IVerilogSourceFile sourceFile =
+            (SystemVerilogCore.Documents.IVerilogSourceFile)this;
+        return SystemVerilogCore.Completion.SignatureHelpProvider.GetSignatureLabels(
+            sourceFile, _parsedDocument, index);
+    }
+
+    /// <summary>
     /// LSP textDocument/foldingRange support: the fold regions the parser
     /// recorded on the document (begin/end, module/endmodule, ...). Returned as
     /// (startLine, endLine) pairs so the LSP layer does not need the editor's

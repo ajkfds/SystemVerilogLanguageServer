@@ -3432,14 +3432,20 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
-    /// Builds the hover detail lines for a parser element: its data type, bit
-    /// width, port direction / port list, function / task signature, ...
+    /// Builds the hover detail lines for a parser element: its bit width, port
+    /// direction / port list, function / task signature, ...
     ///
     /// <para>
     /// The editor's mouse-over hint shows this (it renders the element's
     /// <c>AppendLabel</c>); the language server has to state it as text. Only
     /// information the parser actually has is reported - anything that cannot
     /// be resolved is skipped rather than guessed.
+    /// </para>
+    ///
+    /// <para>
+    /// <b>What belongs here.</b> Only what the declaration label above the
+    /// block cannot show. For a data object that is nothing: the label already
+    /// carries the type, the packed range and the name.
     /// </para>
     /// </summary>
     private static string? BuildElementDetail(SystemVerilogCore.Verilog.INamedElement element)
@@ -3461,14 +3467,13 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
                 if (direction.Length > 0) lines.Add("direction: " + direction);
             }
 
-            if (element is SystemVerilogCore.Verilog.DataObjects.DataObject dataObject)
-            {
-                string? typeName = DescribeDataType(dataObject.DataType);
-                if (typeName != null) lines.Add("type: " + typeName);
-
-                int? bitWidth = dataObject.BitWidth;
-                if (bitWidth != null) lines.Add("bit width: " + bitWidth.Value);
-            }
+            // NOTE: a data object's type and bit width are deliberately NOT
+            // reported. The hover shows the parser's own declaration label
+            // directly above this block, and that label already carries both
+            // ("logic [7:0] aaaa") - so the trailer only repeated it. Because a
+            // single newline collapses to a space in markdown, the repetition
+            // read as one long line: "type: logic [7:0] bit width: 8".
+            // Only what the label cannot show belongs here.
 
             if (element is SystemVerilogCore.Verilog.Function function)
             {

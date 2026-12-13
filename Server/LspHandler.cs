@@ -1524,9 +1524,11 @@ public sealed partial class LspHandler
     /// Problems pane).
     /// </para>
     /// <para>
-    /// The <c>Detail</c> line ("type: logic [7:0]", "ports: ...") is appended
-    /// from the element the hint resolved to. It is extra information the hint
-    /// does not carry, and only exists for an element the symbol table knows.
+    /// The <c>Detail</c> lines ("value: 8", "ports: ...") are appended from the
+    /// element the hint resolved to. They are information the hint does not
+    /// carry, and only exist for an element the symbol table knows. A data
+    /// object contributes none: the label above already shows its type, its
+    /// packed range and its name.
     /// </para>
     /// </remarks>
     private object? HandleHover(JsonElement parameters, CancellationToken cancellationToken)

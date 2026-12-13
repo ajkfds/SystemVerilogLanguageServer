@@ -47,7 +47,6 @@ internal sealed class MessageListController : IUiController
         public int Character { get; init; }
         public string Severity { get; init; } = "info";
         public string Message { get; init; } = "";
-        public string? Code { get; init; }
     }
 
     /// <param name="collect">
@@ -157,6 +156,11 @@ internal sealed class MessageListController : IUiController
     /// and it stays readable at any pane width.
     /// </para>
     /// <para>
+    /// The text is <see cref="UiText.NoWrap"/>: the line keeps its full width
+    /// and the pane scrolls sideways. Wrapping it instead split a message
+    /// mid-word, so the next entry's glyph landed inside the previous message.
+    /// </para>
+    /// <para>
     /// The line number is bracketed so it is distinguishable from the message
     /// text at a glance; the file name is only added when the pane is showing the
     /// whole workspace (in the "current file" scope every line has the same
@@ -174,11 +178,16 @@ internal sealed class MessageListController : IUiController
             Tooltip = entry.Uri,
         };
 
+        // NoWrap, not a wrapping paragraph: the pane scrolls sideways instead.
+        // A wrapped message splits mid-word and the next entry's glyph lands
+        // somewhere in the middle of it, so the list stops being scannable.
+        // It is a flag rather than a Kind so the severity colour survives.
         row.Children.Add(new UiText
         {
             Id = "sev:" + index,
             Text = BuildLine(entry, showFileName),
             Kind = SeverityTextKind(entry.Severity),
+            NoWrap = true,
         });
         return row;
     }
@@ -187,6 +196,13 @@ internal sealed class MessageListController : IUiController
     /// The row's text: <c>●[12] message</c>, or
     /// <c>●[top.sv:12] message</c> when the file has to be named.
     /// </summary>
+    /// <remarks>
+    /// The diagnostic's <c>code</c> (<c>[verilog/floating-input]</c>) is
+    /// deliberately not shown: it is a rule id for tooling, and on a narrow pane
+    /// it is the longest part of the line while being the least useful to a
+    /// reader. The id still travels in <c>publishDiagnostics</c>, so a client
+    /// that wants it has it.
+    /// </remarks>
     internal static string BuildLine(MessageListEntry entry, bool showFileName)
     {
         string line = (entry.Line + 1).ToString(CultureInfo.InvariantCulture);
@@ -194,11 +210,7 @@ internal sealed class MessageListController : IUiController
             ? entry.FileName + ":" + line
             : line;
 
-        string message = entry.Code == null
-            ? entry.Message
-            : entry.Message + " [" + entry.Code + "]";
-
-        return SeverityGlyph(entry.Severity) + "[" + location + "] " + message;
+        return SeverityGlyph(entry.Severity) + "[" + location + "] " + entry.Message;
     }
 
     private static string BuildCounts(List<MessageListEntry> entries)

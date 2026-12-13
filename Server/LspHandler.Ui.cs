@@ -365,7 +365,6 @@ public sealed partial class LspHandler
                         Character = character,
                         Severity = SeverityName(diagnostic.Severity),
                         Message = diagnostic.Message,
-                        Code = diagnostic.Code,
                     });
                 }
             }

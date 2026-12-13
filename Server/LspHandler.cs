@@ -222,23 +222,8 @@ public sealed partial class LspHandler
     // ---------------------- initialize / lifecycle ----------------------
 
     /// <summary>
-    /// Reads <c>capabilities.experimental.rtlHoverHtml</c> from the initialize
-    /// request into <see cref="LspServerOptions.HoverHtml"/>.
+    /// Answers the initialize handshake and prepares the workspace roots.
     /// </summary>
-    /// <remarks>
-    /// <para>
-    /// The client is the only side that knows whether it will mark the markdown
-    /// trusted (a user setting), so it states the choice here rather than the
-    /// server guessing. A client that says nothing keeps the fenced form, which
-    /// needs no trust.
-    /// </para>
-    /// <para>
-    /// <c>experimental</c> is the standard place for a vendor extension in
-    /// <c>ClientCapabilities</c>: it needs no new protocol and an older server
-    /// ignores it.
-    /// </para>
-    /// </remarks>
-
     private object? HandleInitialize(JsonElement parameters, CancellationToken cancellationToken)
     {
         CollectWorkspaceRoots(parameters);
@@ -1560,31 +1545,22 @@ public sealed partial class LspHandler
         // the messages and for "is there anything here at all".
         ISystemVerilogNamedElement? def = GetOrCreateProjectForUri(file.Id).FindDefinition(file, index);
 
-        // The label is rendered in ONE of two forms:
-        //   fence  - markdown code block; colours re-derived by a TextMate
-        //            grammar from the text (works where the text identifies the
-        //            colour, guesses where it does not);
-        //   html   - inline spans carrying the palette index the parser recorded,
-        //            so every run is exact.
-        // The client decides which it can show: HTML needs supportHtml +
-        // isTrusted, because the markdown sanitizer strips style otherwise.
-        // Sending the choice from the client keeps one switch for it.
-        // One form only: inline HTML carrying the palette index the parser
-        // recorded, so every run is exact. The fenced alternative needed a
-        // generated TextMate grammar to re-derive colours from the text, and it
-        // could not tell a net from a register; it is gone.
+        // The label has ONE form: inline HTML spans carrying the palette index
+        // the parser recorded, so every run is exact. The fenced alternative
+        // needed a generated TextMate grammar to re-derive the colours from the
+        // text, and it could not tell a net from a register; it is gone.
         string? labelBlock = def is InMemoryElement sourceElement
             ? SystemVerilogCore.Documents.VerilogLabelHtml.ToHtml(
                 SystemVerilogCore.Documents.ElementLabelReader.BuildLabel(sourceElement.Source))
             : null;
 
-        string? content = SystemVerilogCore.Documents.HintContentReader.ToMarkdown(hint, labelBlock, html: true);
+        string? content = SystemVerilogCore.Documents.HintContentReader.ToMarkdown(hint, labelBlock);
 
         // A BUILDING BLOCK name has no hint label: the parser's hint path
         // resolves identifiers (data objects, functions, typedefs, macros), and
         // a module / interface name is a declaration, not a reference. Those
-        // keep the symbol-table signature the hover has always shown - in the
-        // same fence, so every hover is coloured by the same grammar.
+        // keep the symbol-table signature the hover has always shown - as one
+        // keyword run, so every hover is coloured the same way.
         if (content == null)
         {
             if (def == null) return null;
@@ -1608,22 +1584,11 @@ public sealed partial class LspHandler
             content += "\n\n" + inMemoryElement.Detail;
         }
 
-        // The label is coloured by the renderer chosen above; this method only
-        // decides the FORM (fence vs inline HTML). Inline HTML keeps its colours
-        // because the host builds the MarkdownString with supportHtml = true,
-        // and only `color` / `background-color` (6-digit hex) survive the
-        // sanitizer - `class` and other properties are removed by design
-        // (microsoft/vscode#121497).
-
-
-
-
-
-        //
-
-
-
-
+        // The label keeps its colours because the host builds the
+        // MarkdownString with supportHtml = true, and only `color` /
+        // `background-color` (6-digit hex) survive the sanitizer - `class` and
+        // other properties are removed by design (microsoft/vscode#121497).
+        // (See VerilogLabelHtml for the exact rules.)
         return new Hover
         {
             Contents = new MarkupContent

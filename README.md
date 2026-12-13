@@ -155,12 +155,17 @@ Each workspace folder is its **own project**, and a project **is** a name space:
 
 ## Hover output
 
-A hover shows the parser's own declaration label inside a fenced code block
-tagged `systemverilog-hover`. The VS Code extension contributes a TextMate
-grammar **for that tag only**, generated from the C# palette, because VS Code's
-markdown sanitizer strips `style` / `class` and there is no other way to colour
-the block. The grammar is deliberately *not* contributed for `systemverilog`:
-that would take highlighting away from the semantic tokens.
+A hover shows the parser's own declaration label as **inline-coloured HTML**: a
+run of `<span style="color:#RRGGBB;">` elements, one per parser run, carrying the
+palette index the parser recorded. That is why a port name is coloured as the net
+/ register / variable it actually resolved to, which a TextMate grammar could
+only guess from the text.
+
+VS Code's markdown sanitizer keeps `color` / `background-color` (6-digit hex) and
+drops every other CSS property - including a whole `style` attribute that holds
+one - so `VerilogLabelHtml` emits `color` only. The client must set
+`supportHtml` on the `MarkdownString`; `isTrusted` is not needed. Every text run
+is HTML-encoded, because a label carries file content (signal names, comments).
 
 ## Editor integration
 

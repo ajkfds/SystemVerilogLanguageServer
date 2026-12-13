@@ -113,10 +113,11 @@ public sealed partial class LspHandler
         }
 
         // The instantiation is replaced as a whole, so the edit range is the
-        // instantiation's own source range. The adapter rebuilds the text with
-        // the same indent the editor uses.
-        string indent = GetLineIndent(file, index);
-        string? replacement = file.ApplyAutoConnect(index, selections, indent);
+        // instantiation's own source range. The indent is NOT passed in: the
+        // builder reads it from the instantiation's first line. The caret's own
+        // line is usually a port row (one level deeper), so using it made every
+        // re-apply add an indent level.
+        string? replacement = file.ApplyAutoConnect(index, selections);
         if (replacement == null) return Array.Empty<TextEdit>();
 
         if (!TryGetInstantiationRange(file, index, out int start, out int end))
@@ -170,19 +171,6 @@ public sealed partial class LspHandler
         return false;
     }
 
-    /// <summary>
-    /// The leading whitespace of the line containing <paramref name="index"/>,
-    /// reused as the indent for the rebuilt instantiation.
-    /// </summary>
-    private static string GetLineIndent(InMemoryFile file, int index)
-    {
-        SystemVerilogCore.Documents.EditableTextDocument doc = file.CodeDocument;
-        int line = doc.GetLineAt(index);
-        string text = doc.GetLineText(line);
-        int i = 0;
-        while (i < text.Length && (text[i] == ' ' || text[i] == '\t')) i++;
-        return text.Substring(0, i);
-    }
 }
 
 // ---------------------- DTOs ----------------------

@@ -128,8 +128,7 @@ public sealed partial class LspHandler
                 if (parsed == null) return -1;
                 if (!AutoConnectBuilder.TryGetInstantiationRange(parsed, anchor, out _, out _)) return -1;
                 return anchor;
-            },
-            getIndent: _ => GetLineIndent(file, anchor));
+            });
 
         string panelId = "autoConnect:" + Guid.NewGuid().ToString("N");
         _uiSessions[panelId] = new UiSession(panelId, controller, file);

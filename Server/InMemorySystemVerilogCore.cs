@@ -2830,13 +2830,12 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     internal string? ApplyAutoConnect(
         int index,
-        IReadOnlyDictionary<string, string?> selections,
-        string indent)
+        IReadOnlyDictionary<string, string?> selections)
     {
         EnsureBuilt();
         if (_parsedDocument == null) return null;
         return SystemVerilogCore.Snippets.AutoConnect.AutoConnectBuilder.Apply(
-            _parsedDocument, index, selections, indent);
+            _parsedDocument, index, selections);
     }
 
     /// <summary>

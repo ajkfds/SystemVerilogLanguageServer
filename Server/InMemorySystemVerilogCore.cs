@@ -270,6 +270,113 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     private readonly object _hierarchyWalkLock = new();
 
     /// <summary>
+    /// The cancellation token of the hierarchy walk running on the CURRENT
+    /// execution context, or null when the caller is not a walk.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why an async-local and not a field.</b> The same per-instance parse
+    /// entry point (<see cref="InMemoryFile.ParseInstanceItem"/>) serves the
+    /// background walk AND the foreground requests (the click's own parse, an
+    /// expand). A plain field would make a foreground parse inherit the walk's
+    /// token and abort the very parse the user is waiting for. An async-local
+    /// flows only into the walk's own task, so exactly the walk's parses are
+    /// cancellable and a foreground parse always runs to completion.
+    /// </para>
+    /// <para>
+    /// This is what makes "a newer click cancels the previous walk" stop
+    /// <b>inside</b> a module parse instead of after it: the parser reads the
+    /// token while scanning (<c>WordScanner.CheckCancelToken</c>), so an
+    /// abandoned walk of a large module stops within a few tokens.
+    /// </para>
+    /// </remarks>
+    private readonly AsyncLocal<CancellationToken?> _walkToken = new();
+
+    /// <summary>
+    /// The walk token of the calling execution context, or null outside a walk.
+    /// </summary>
+    internal CancellationToken? CurrentWalkToken => _walkToken.Value;
+
+    /// <summary>
+    /// How many client <c>rtl/hierarchy</c> requests are being answered right
+    /// now, and an event that fires when that count changes.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the walk must wait for this.</b> Both the walk and a listing
+    /// request go through <c>InMemoryFile.GetTreeNodeChildren</c>, which takes
+    /// one process-wide semaphore (<c>_hierarchyUpdateSemaphore</c>) because the
+    /// Updater swaps <c>Data.Item.Items</c> underneath. The semaphore is
+    /// <b>not fair</b>: a walk that asks for it again immediately - it does so
+    /// once per instance, thousands of times - keeps winning against the
+    /// client's one request. That is the reported symptom exactly: the
+    /// notification arrives, the client asks for the children, and the answer
+    /// queues behind an unbounded number of background instance parses (the
+    /// "wait spinner sits there for a long time").
+    /// </para>
+    /// <para>
+    /// So the walk parks here while a request is in flight. It is a one-way
+    /// priority: only the walk yields, a request never waits for a walk. The
+    /// walk also yields before it starts an instance parse, which is the long
+    /// part, so a request that arrives mid-walk is answered promptly.
+    /// </para>
+    /// </remarks>
+    private int _foregroundHierarchyRequests;
+    private readonly object _foregroundHierarchyLock = new();
+    private System.Threading.ManualResetEventSlim? _foregroundHierarchyIdle;
+
+    /// <summary>
+    /// Marks the start of a client <c>rtl/hierarchy</c> request, so the
+    /// background walk yields until the matching <see cref="EndForegroundHierarchy"/>.
+    /// </summary>
+    internal void BeginForegroundHierarchy()
+    {
+        lock (_foregroundHierarchyLock)
+        {
+            _foregroundHierarchyRequests++;
+            _foregroundHierarchyIdle ??= new System.Threading.ManualResetEventSlim(true);
+            _foregroundHierarchyIdle.Reset();
+        }
+    }
+
+    /// <summary>Marks the end of a client <c>rtl/hierarchy</c> request.</summary>
+    internal void EndForegroundHierarchy()
+    {
+        lock (_foregroundHierarchyLock)
+        {
+            if (_foregroundHierarchyRequests > 0) _foregroundHierarchyRequests--;
+            if (_foregroundHierarchyRequests == 0) _foregroundHierarchyIdle?.Set();
+        }
+    }
+
+    /// <summary>
+    /// Blocks the calling walk until no <c>rtl/hierarchy</c> request is being
+    /// answered, or throws when <paramref name="token"/> is cancelled first.
+    /// </summary>
+    /// <remarks>
+    /// Called from the walk only. The wait is bounded (200 ms) so a cancelled
+    /// walk notices quickly even while a request is in flight, and so a request
+    /// that never calls <see cref="EndForegroundHierarchy"/> cannot park the
+    /// walk forever.
+    /// </remarks>
+    internal void WaitForForegroundHierarchy(CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+
+            System.Threading.ManualResetEventSlim? idle;
+            lock (_foregroundHierarchyLock)
+            {
+                if (_foregroundHierarchyRequests == 0) return;
+                idle = _foregroundHierarchyIdle;
+            }
+            if (idle == null) return;
+            idle.Wait(200, token);
+        }
+    }
+
+    /// <summary>
     /// Where a hierarchy walk starts: the file the user clicked, plus the chain
     /// of instance names that led to the node.
     /// </summary>
@@ -363,6 +470,13 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         System.Threading.CancellationToken token = cancellation.Token;
         _ = Task.Run(() =>
         {
+            // Publish the walk's token to everything this task calls, so the
+            // parses it triggers can be cancelled mid-module. Without this the
+            // token stopped at the level boundary: a click during a large module
+            // parse waited for that whole module before the walk noticed it had
+            // been superseded (the reported "long wait before the children
+            // appear"). See CurrentWalkToken.
+            _walkToken.Value = token;
             try
             {
                 WalkHierarchy(root, token);
@@ -428,18 +542,91 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     }
 
     /// <summary>
-    /// Parses the instance tree below <paramref name="root"/>, depth first.
+    /// Parses the instance tree below <paramref name="root"/> in TWO phases:
+    /// first the one level the user just asked for, then everything down to the
+    /// leaves.
     /// </summary>
     /// <remarks>
-    /// Every level is materialised through the same builder the listing uses
-    /// (<c>InMemoryFile.GetTreeNodeChildren</c>), so the walk fills in exactly
-    /// the nodes the tree would show - it does not invent a second traversal.
+    /// <para>
+    /// <b>Why two phases.</b> The click only needs the clicked node's children.
+    /// Walking depth-first from there (what this used to do) made the client's
+    /// own <c>rtl/hierarchy</c> request queue behind a parse of some unrelated
+    /// deep module, which is the reported "the wait spinner sits there for a
+    /// long time before the children appear". Phase 1 materialises the level the
+    /// user is looking at - through the same builder the listing uses
+    /// (<see cref="InMemoryFile.GetTreeNodeChildrenPublic"/>), so it fills in
+    /// exactly the nodes the tree will ask for - and announces it. Phase 2 then
+    /// fills in the rest in the background, where nobody is waiting for it.
+    /// </para>
+    /// <para>
+    /// <b>Foreground wins.</b> Phase 2 yields to every client
+    /// <c>rtl/hierarchy</c> request (see <see cref="WaitForForegroundHierarchy"/>),
+    /// so the answer to the click is never queued behind the background work.
+    /// The token is checked between levels AND inside the parses (see
+    /// <see cref="CurrentWalkToken"/>), so a newer click abandons this walk
+    /// instead of waiting for it.
+    /// </para>
     /// </remarks>
     private void WalkHierarchy(HierarchyWalkRoot root, System.Threading.CancellationToken token)
     {
         InMemoryFile? file = FindFileByUri(root.Uri);
         if (file == null) return;
 
+        // ---- phase 1: the ONE level the click asked for -------------------
+        // Phase 1 already ran on the request thread (see
+        // LspHandler.HandleReparse) so the reply carried it; running it again
+        // here is cheap - the builder reuses the nodes it made, and every
+        // instance parse is skipped by IsInstanceParseCurrent - and it covers a
+        // walk started from anywhere else.
+        //
+        // This is also the "cancel the old walk" boundary: a newer click has
+        // already cancelled this token, and phase 1 checks it before touching
+        // the tree, so an abandoned walk costs nothing here.
+        IReadOnlyList<IVerilogTreeNode> level = MaterializeHierarchyLevel(file, root, token);
+        if (level.Count == 0) return;
+
+        // ---- phase 2: everything below, depth first -----------------------
+        foreach (IVerilogTreeNode child in level)
+        {
+            token.ThrowIfCancellationRequested();
+
+            // Only instances nest: an include header and an imported package
+            // are leaves in the tree, so descending into them would parse
+            // nothing and only cost a lookup.
+            if (child.Kind is not (SystemVerilogCore.Tree.VerilogTreeNodeKind.ModuleInstance
+                or SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance))
+            {
+                continue;
+            }
+            WalkBelow(file, child, token);
+        }
+    }
+
+    /// <summary>
+    /// Phase 1: materialises the children of the node
+    /// <paramref name="root"/> addresses and announces the level, so the client
+    /// can draw it before any deeper parse starts.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>This is the level the user is waiting for.</b> The click only asked
+    /// for the clicked node's children; everything below is speculative. Doing
+    /// this first - and on the request thread from the click path - is what
+    /// removes the reported "spinner sits there for a long time before the
+    /// children appear": previously the depth-first walk started with an
+    /// unrelated deep module and the client's own <c>rtl/hierarchy</c> request
+    /// queued behind it.
+    /// </para>
+    /// <para>
+    /// Through the same builder the listing uses
+    /// (<see cref="InMemoryFile.GetTreeNodeChildrenPublic"/>), so the walk fills
+    /// in exactly the nodes the tree will ask for - it does not invent a second
+    /// traversal.
+    /// </para>
+    /// </remarks>
+    internal IReadOnlyList<IVerilogTreeNode> MaterializeHierarchyLevel(
+        InMemoryFile file, HierarchyWalkRoot root, System.Threading.CancellationToken token)
+    {
         // The file itself needs its bodies before anything below it exists: an
         // index parse registered the block names and stopped.
         file.EnsureBuiltForResolve();
@@ -458,11 +645,19 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
                     break;
                 }
             }
-            if (next == null) return;   // stale chain: the tree moved under us
+            if (next == null) return Array.Empty<IVerilogTreeNode>();  // stale chain
             current = next;
         }
 
-        WalkBelow(file, current, token);
+        IReadOnlyList<IVerilogTreeNode> children = file.GetTreeNodeChildrenPublic(current);
+
+        // The level just landed: let the client draw it. This is the push that
+        // makes the children appear, and it happens BEFORE any deeper parse.
+        if (current is SystemVerilogCore.Data.VerilogItem item)
+        {
+            item.NotifyPresentationChanged();
+        }
+        return children;
     }
 
     /// <summary>
@@ -474,10 +669,15 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// for: an instance's children come from its own parameter-overridden parse,
     /// so a node that has not been parsed has nothing to list.
     /// </remarks>
-    private static void WalkBelow(
+    private void WalkBelow(
         InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+
+        // Before the expensive part (the instance parse inside the builder).
+        // A client request that is waiting for the tree semaphore gets it first,
+        // so the click's own level is never queued behind this subtree.
+        WaitForForegroundHierarchy(token);
 
         IReadOnlyList<IVerilogTreeNode> children = file.GetTreeNodeChildrenPublic(node);
 
@@ -1702,7 +1902,21 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
 
             _built = true;
             _indexOnly = false;
-            BuildSymbols(_codeDocument.GetText());
+            try
+            {
+                BuildSymbols(_codeDocument.GetText());
+            }
+            catch (OperationCanceledException)
+            {
+                // A parse the hierarchy walk abandoned must not leave this file
+                // looking built: BuildSymbols fills the tables in place, so a
+                // cancelled pass leaves them empty while _built is already set.
+                // Clearing the flag makes the next reader parse it again (and
+                // keeps the previous parse result readable in the meantime,
+                // which is the invariant Rebuild is built around).
+                _built = false;
+                throw;
+            }
         }
     }
 
@@ -2179,6 +2393,13 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
                     buildingBlockName);
             }
         }
+        catch (OperationCanceledException)
+        {
+            // The hierarchy walk was superseded while this level's parse was
+            // running. Rethrow instead of answering with the half-built list:
+            // the walk has to stop, not carry on with a level it did not finish.
+            throw;
+        }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"rtl/hierarchy: tree build failed for {node.Name}: {ex.Message}");
@@ -2192,7 +2413,8 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     private static SystemVerilogCore.Verilog.ParsedDocument? ParseInstanceNode(
         InMemoryFile source,
-        SystemVerilogCore.Verilog.Items.IBuildingBlockInstantiation instantiation)
+        SystemVerilogCore.Verilog.Items.IBuildingBlockInstantiation instantiation,
+        System.Threading.CancellationToken? cancellationToken = null)
     {
         string? moduleName = instantiation.SourceName;
         Dictionary<string, SystemVerilogCore.Verilog.Expressions.Expression>? overrides =
@@ -2202,12 +2424,17 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // Same reason as ParseSystemVerilog: the instance result is recorded on
         // the plugin file, which is where InstanceTextFile.ParsedDocument reads
         // it back from (keyed by module name + parameter overrides).
+        //
+        // The token is what makes a superseded hierarchy walk stop inside a
+        // module: an instance parse IS the walk's unit of work, so checking the
+        // token only between levels left one whole module parse unavoidable
+        // after a click had already moved on.
         return SystemVerilogCore.Parsing.ParseEngine.ParseInstanceAsync(
             source.CodeDocumentText,
             source,
             moduleName,
             overrides,
-            null,
+            cancellationToken,
             source.CodeDocument as SystemVerilogCore.Documents.IVerilogTextDocument)
             .GetAwaiter().GetResult();
     }
@@ -2538,7 +2765,15 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         SystemVerilogCore.Verilog.ParsedDocument? parsed = null;
         try
         {
-            parsed = ParseInstanceNode(source, instantiating);
+            parsed = ParseInstanceNode(source, instantiating, ProjectOwner?.Core?.CurrentWalkToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // A hierarchy walk was superseded while this instance was being
+            // parsed. Leave the node as it was (no stamp, no result): the newer
+            // walk parses it again, and the tree keeps whatever it already
+            // showed instead of a half-built node.
+            return;
         }
         catch (Exception ex)
         {
@@ -3130,8 +3365,20 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // and the instance table, and the project's item tree is its own
         // (RegisterItemTreeEntry), so the parser reaches all of it through the
         // contracts. No plugin-side file is involved.
+        //
+        // The token defaults to the hierarchy walk's (when this runs on a walk's
+        // task), so a parse the walk started can be abandoned MID-MODULE. The
+        // walk used to check its token only between levels, which meant a click
+        // during one large module parse waited for that whole module before the
+        // superseded walk noticed - the reported "long wait before the children
+        // appear". A foreground parse runs outside any walk, so it inherits
+        // null and is never cancelled by a walk.
         return SystemVerilogCore.Parsing.ParseEngine.ParseSystemVerilogAsync(
-            text, this, cancellationToken, _codeDocument, parseMode);
+            text,
+            this,
+            cancellationToken ?? ProjectOwner?.Core?.CurrentWalkToken,
+            _codeDocument,
+            parseMode);
     }
 
     /// <summary>

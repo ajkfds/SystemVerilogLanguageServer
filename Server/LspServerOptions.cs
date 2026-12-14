@@ -44,6 +44,26 @@ public sealed class LspServerOptions
     public int MaxEagerParseFiles { get; set; } = 200;
 
     /// <summary>
+    /// Whether clicking a hierarchy node also fills in everything BELOW it in
+    /// the background (phase 2 of the two-phase walk).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Phase 1 is not optional</b>: it is the level the user clicked, and it
+    /// always runs on the request thread so the reply already carries it. This
+    /// switch only controls the speculative part - the levels the user has not
+    /// asked for yet.
+    /// </para>
+    /// <para>
+    /// Default on, because that is what makes the SECOND click cheap: expanding
+    /// a grandchild then costs nothing. Turning it off leaves every level to be
+    /// parsed when it is expanded (which still works - it is just slower), and
+    /// makes the background work stop competing with the foreground entirely.
+    /// </para>
+    /// </remarks>
+    public bool BackgroundHierarchyWalk { get; set; } = true;
+
+    /// <summary>
     /// Name reported in the <c>initialize</c> result's <c>serverInfo</c>. A
     /// wrapper reports its own name so the client log says which binary is
     /// actually answering.

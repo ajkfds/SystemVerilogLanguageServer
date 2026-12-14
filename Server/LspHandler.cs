@@ -887,13 +887,16 @@ public sealed partial class LspHandler
         }
         PushDiagnostics(project, uri);
 
-        // ...and, in parallel, the walk that fills in everything BELOW that
-        // level. The first load only built the building-block index (names,
-        // bodies skipped), so the tree shows names and nothing deeper until
-        // something parses the bodies; this is that something. It runs in the
-        // background and a newer click cancels it, so clicking along a deep
-        // tree stays cheap.
-        _core.StartHierarchyWalk(new InMemorySystemVerilogCore.HierarchyWalkRoot
+        // PHASE 1, on this thread: materialise the one level the user clicked
+        // and push it, so the children exist BEFORE the client's rtl/hierarchy
+        // request arrives. This is the difference the user sees - the tree used
+        // to wait for the background walk below to get round to this level.
+        //
+        // It runs on the request thread because that is the only place the work
+        // is ordered ahead of the walk: the walk and the listing share one
+        // process-wide semaphore that is not fair, so a walk already running
+        // would win the race for it (see WaitForForegroundHierarchy).
+        InMemorySystemVerilogCore.HierarchyWalkRoot walkRoot = new()
         {
             // The chain is based on the file the expansion was requested on,
             // which the client echoes back as parentUri (the same base the
@@ -902,9 +905,53 @@ public sealed partial class LspHandler
             // does not declare.
             Uri = parentUri ?? uri,
             InstancePath = instancePath ?? (IReadOnlyList<string>)Array.Empty<string>(),
-        });
+        };
+        // NOTE: the walk's file is the chain's BASE (walkRoot.Uri = parentUri),
+        // which is the file the instance path is resolved in - NOT `file`, the
+        // instantiated module's own source that was just re-parsed above. The
+        // two are different documents, so passing `file` would resolve the
+        // chain against the wrong tree and materialise nothing.
+        InMemoryFile? chainBase = _core.FindFileByUri(walkRoot.Uri);
+        if (chainBase != null) TryMaterializeClickedLevel(walkRoot, chainBase);
+
+        // PHASE 2, in the background: everything BELOW that level. The first
+        // load only built the building-block index (names, bodies skipped), so
+        // the tree shows names and nothing deeper until something parses the
+        // bodies; this is that something. A newer click cancels it, and it
+        // yields to every rtl/hierarchy request, so clicking along a deep tree
+        // stays cheap.
+        _core.StartHierarchyWalk(walkRoot);
 
         return new { parsed = true, instance = parsedAsInstance };
+    }
+
+    /// <summary>
+    /// Runs phase 1 of the hierarchy walk on the request thread: parses the
+    /// bodies the clicked level needs and pushes the level.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Failure here must not fail <c>rtl/reparse</c>: the walk repeats phase 1
+    /// in the background, so the tree still fills in - only later. So a failure
+    /// is logged and swallowed.
+    /// </para>
+    /// <para>
+    /// The token is <see cref="CancellationToken.None"/> on purpose. This is the
+    /// parse the user is waiting for, so it must not be abandoned by the walk it
+    /// is about to start; the walk has its own token for phase 2.
+    /// </para>
+    /// </remarks>
+    private void TryMaterializeClickedLevel(
+        InMemorySystemVerilogCore.HierarchyWalkRoot walkRoot, InMemoryFile file)
+    {
+        try
+        {
+            _core.MaterializeHierarchyLevel(file, walkRoot, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Options.WriteLog($"rtl/reparse: phase 1 failed for {walkRoot.Uri}: {ex.Message}");
+        }
     }
 
     private object? HandleShutdown(JsonElement parameters, CancellationToken cancellationToken) => null;
@@ -1757,6 +1804,28 @@ public sealed partial class LspHandler
     /// Response: <c>{ "nodes": [ RtlHierarchyNode, ... ] }</c>.
     /// </summary>
     private object? HandleHierarchy(JsonElement parameters, CancellationToken cancellationToken)
+    {
+        // Tell the background hierarchy walk that a request is being answered,
+        // so it yields the (unfair) tree semaphore instead of grabbing it again
+        // for the next instance it wants to parse. Without this the client's
+        // request - the one the user is waiting for - queues behind an
+        // unbounded number of background parses.
+        _core.BeginForegroundHierarchy();
+        try
+        {
+            return HandleHierarchyCore(parameters, cancellationToken);
+        }
+        finally
+        {
+            _core.EndForegroundHierarchy();
+        }
+    }
+
+    /// <summary>
+    /// The body of <see cref="HandleHierarchy"/>, with the foreground marker
+    /// already taken (see <see cref="InMemorySystemVerilogCore.BeginForegroundHierarchy"/>).
+    /// </summary>
+    private object? HandleHierarchyCore(JsonElement parameters, CancellationToken cancellationToken)
     {
         // The node to expand is identified by an opaque token the client echoes
         // back verbatim (see ExpandToken). A missing token means "the workspace

@@ -50,7 +50,12 @@ public static class LspServerHost
         // redraws as the levels land. A headless host (the test suite, a
         // one-shot command) leaves it off so its parse results stay stable.
         // See InMemorySystemVerilogCore.BackgroundHierarchyWalkEnabled.
-        core.BackgroundHierarchyWalkEnabled = true;
+        //
+        // It is a setting because phase 2 is speculative work: a user on a very
+        // large design may prefer every level to be parsed only when expanded.
+        // Phase 1 (the level actually clicked) always runs, so turning this off
+        // costs latency, never correctness.
+        core.BackgroundHierarchyWalkEnabled = options.BackgroundHierarchyWalk;
         LspHandler handler = new(core) { Options = options };
         // The host's own menu rows (a wrapper's settings) are installed before
         // the first request can arrive, so the very first rtl/hierarchyMenu

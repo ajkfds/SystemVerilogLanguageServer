@@ -64,10 +64,15 @@ public static class LspServerHost
         LspStreamReader reader = new(input);
         LspStreamWriter writer = new(output);
 
-        // Server-initiated notifications (publishDiagnostics) are pushed
-        // synchronously while handling client messages, so the writer is
-        // only ever used from this single loop: no interleaving.
-        handler.NotificationSender = (msg) => writer.WriteMessageAsync(msg, cancellationToken).GetAwaiter().GetResult();
+        // Server-initiated notifications (publishDiagnostics, rtl/log) are
+        // pushed from two places now: the message loop and the log pump's timer
+        // thread. LspStreamWriter serialises its own writes, so a frame can never
+        // be interleaved with another - see its remarks.
+        handler.NotificationSender =
+            (msg) => writer.WriteMessageAsync(msg, cancellationToken).GetAwaiter().GetResult();
+        // Nothing is logged until the client asks for the tail (rtl/log/enable),
+        // so a session that never opens the log pays one volatile read per call.
+        handler.StartLogPump(cancellationToken);
 
         try
         {

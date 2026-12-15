@@ -183,6 +183,10 @@ public sealed partial class LspHandler
         // extension only registers one static "Show Menu..." command.
         _requestHandlers["rtl/hierarchyMenu"] = HandleHierarchyMenu;
         _requestHandlers["rtl/hierarchyMenuInvoke"] = HandleHierarchyMenuInvoke;
+        // Live log tail (see LspHandler.Log.cs). A request, not a notification,
+        // because the client needs the answer ("on, and N dropped") to decide
+        // whether to open its own Output channel.
+        _requestHandlers["rtl/log/enable"] = HandleLogEnable;
 
         _notificationHandlers["initialized"] = HandleInitialized;
         _notificationHandlers["exit"] = HandleExit;

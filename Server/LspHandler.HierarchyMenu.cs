@@ -195,25 +195,11 @@ public sealed partial class LspHandler
         InMemoryFile? file = TryLoadFileFromDisk(project, normalized);
         if (file == null) return null;
 
-        // Parsing is lazy (initialize only builds the building-block INDEX), so
-        // a request that walks instantiations - the simulation setup does
-        // exactly that - would see only names and silently miss the
-        // dependencies. Collecting the files a simulator would compile walks
-        // every instantiation in the design, so it needs the bodies of the
-        // whole design - not just the index the hierarchy's first load builds.
-        //
-        // EVERY project, not just this node's: a `// @project <name>`
-        // instantiation makes the collector descend into the referenced
-        // project's files, and those are index-only too.
-        foreach (InMemoryProject each in _core.Projects)
-        {
-            InMemoryFile.EnsureProjectBuilt(each);
-        }
-
-        // The simulation setup walks the instance tree. This host answers that
-        // walk from the UI-free builder (FindInstanceItem), so nothing has to be
-        // prepared here - the old PrepareItemTree pass existed only because the
-        // editor's Updater was the sole producer of the item tree.
+        // NOTE: the whole-hierarchy parse the simulation setup needs is NOT done
+        // here. This method runs for every node menu the user opens, and parsing
+        // the design to the leaves for a menu would be wildly out of proportion.
+        // It happens in BuildSimulationSetupText, which only runs when the user
+        // actually invokes the row.
 
         // The parse result, name spaces and buffer live on this object, so both
         // the menu's "has it been parsed" gate and the simulation-setup
@@ -249,6 +235,45 @@ public sealed partial class LspHandler
         // the menu carries - no narrowing to a host type.
         SystemVerilogCore.Documents.IVerilogSourceFile? file = context.File;
         if (file == null) return null;
+
+        // ---- parse the whole hierarchy first ----------------------------
+        // The collector walks the INSTANCE tree, and an instance node only has a
+        // parse result once it has been expanded: a node nobody clicked is empty,
+        // so everything below it would be missing from the compile list - a
+        // silently short answer, which is worse than a slow one.
+        //
+        // So the hierarchy is parsed down to the LEAVES, synchronously, before
+        // the collector runs. This is the row the user invoked, so blocking here
+        // is the honest behaviour: the answer describes the whole design or it
+        // does not describe it.
+        //
+        // The background walk is NOT a substitute (StartHierarchyWalk): it is
+        // speculative, it is cancellable, it yields to foreground requests, and
+        // it returns immediately - none of which is compatible with "collect the
+        // complete list".
+        InMemoryFile? memFile = file as InMemoryFile;
+        if (memFile != null)
+        {
+            try
+            {
+                int parsed = _core.WalkAllHierarchiesToLeaves(
+                    new System.Collections.Generic.List<InMemoryProject>(_core.Projects),
+                    memFile,
+                    System.Threading.CancellationToken.None);
+
+                SystemVerilogCore.Global.AppendLog(
+                    "simulation setup: parsed " + parsed + " instance(s) to the leaves for " + memFile.Id,
+                    SystemVerilogCore.LogColor.Debug);
+            }
+            catch (Exception ex)
+            {
+                // A walk failure must not cost the whole row: the collector still
+                // runs on what was parsed and reports the rest as unfound.
+                SystemVerilogCore.Global.AppendLog(
+                    "simulation setup: hierarchy walk failed: " + ex.Message,
+                    SystemVerilogCore.LogColor.Error);
+            }
+        }
 
         SystemVerilogCore.Verilog.ParsedDocument? parsedDocument =
             file.VerilogParsedResult as SystemVerilogCore.Verilog.ParsedDocument;

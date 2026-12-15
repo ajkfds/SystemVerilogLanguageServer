@@ -670,14 +670,21 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// so a node that has not been parsed has nothing to list.
     /// </remarks>
     private void WalkBelow(
-        InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token)
+        InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token,
+        bool yieldToForeground = true)
     {
         token.ThrowIfCancellationRequested();
 
         // Before the expensive part (the instance parse inside the builder).
         // A client request that is waiting for the tree semaphore gets it first,
         // so the click's own level is never queued behind this subtree.
-        WaitForForegroundHierarchy(token);
+        //
+        // The synchronous whole-design walk
+        // (<see cref="WalkAllHierarchiesToLeaves"/>) passes false: it IS the
+        // foreground request, so yielding would park it against itself - and it
+        // would wait for a hierarchy request that can only be answered after this
+        // one returns.
+        if (yieldToForeground) WaitForForegroundHierarchy(token);
 
         IReadOnlyList<IVerilogTreeNode> children = file.GetTreeNodeChildrenPublic(node);
 
@@ -700,8 +707,108 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             {
                 continue;
             }
-            WalkBelow(file, child, token);
+            WalkBelow(file, child, token, yieldToForeground);
         }
+    }
+
+    /// <summary>
+    /// Parses every hierarchy in <paramref name="projects"/> down to the leaves,
+    /// <b>synchronously</b>, and returns when the whole design is parsed.
+    /// </summary>
+    /// <param name="projects">The projects to walk (every project of the session).</param>
+    /// <param name="cancellationToken">Stops the walk between levels.</param>
+    /// <returns>How many instance nodes were materialised, for the caller's log.</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>Why this exists.</b> The simulation setup walks the instance tree to
+    /// find the files a simulator would compile, and that walk reads
+    /// <c>VerilogInstanceItem.ParsedResult</c> - which is filled in only when a
+    /// node is EXPANDED. A node that has never been expanded therefore looks
+    /// empty, the setup misses everything below it, and the compile list is
+    /// silently short. The background walk (<see cref="StartHierarchyWalk"/>) is
+    /// not a substitute: it is speculative, cancellable, yields to foreground
+    /// requests, and returns immediately.
+    /// </para>
+    /// <para>
+    /// <b>It is deliberately blocking.</b> The user asked for the setup of the
+    /// WHOLE design, so the answer has to describe the whole design - a partial
+    /// list is worse than a slow one. Everything below is parsed with the same
+    /// builder the tree listing uses
+    /// (<see cref="InMemoryFile.GetTreeNodeChildrenPublic"/>), so this walk cannot
+    /// invent nodes the tree would not show.
+    /// </para>
+    /// <para>
+    /// <b>Ordering.</b> The file the user asked about is walked first, so its
+    /// subtree is complete even if the token is cancelled later, and so the
+    /// files it reaches land at the top of the setup's list.
+    /// </para>
+    /// </remarks>
+    internal int WalkAllHierarchiesToLeaves(
+        IReadOnlyList<InMemoryProject> projects,
+        InMemoryFile? first,
+        System.Threading.CancellationToken cancellationToken)
+    {
+        int parsed = 0;
+
+        // The clicked file first (see the remarks), then every other file of
+        // every project. The instance tree of one file can reach another
+        // project's files through `// @project`, so walking all of them is what
+        // makes the answer complete rather than "complete for one folder".
+        if (first != null)
+        {
+            parsed += WalkFileToLeaves(first, cancellationToken);
+        }
+
+        foreach (InMemoryProject project in projects)
+        {
+            foreach (InMemoryFile file in project.FilesInternal)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (ReferenceEquals(file, first)) continue;
+                parsed += WalkFileToLeaves(file, cancellationToken);
+            }
+        }
+        return parsed;
+    }
+
+    /// <summary>
+    /// Walks one file's hierarchy down to the leaves.
+    /// </summary>
+    /// <remarks>
+    /// A file that declares only packages / classes has no hierarchy, and its
+    /// bodies are not needed to find the files a simulator compiles - so it is
+    /// left at its index parse instead of being parsed for nothing.
+    /// </remarks>
+    private int WalkFileToLeaves(InMemoryFile file, System.Threading.CancellationToken cancellationToken)
+    {
+        // The file's own bodies first: an index parse registered the block names
+        // and skipped them, so there is nothing below to walk yet.
+        file.EnsureBuiltForResolve();
+        cancellationToken.ThrowIfCancellationRequested();
+
+        IReadOnlyList<IVerilogTreeNode> level =
+            file.GetTreeNodeChildrenPublic(file.CreateTreeNode());
+
+        int parsed = 0;
+        foreach (IVerilogTreeNode child in level)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Only instances nest (same rule as the background walk): a header
+            // and an imported package are leaves, so descending would parse
+            // nothing.
+            if (child.Kind is not (SystemVerilogCore.Tree.VerilogTreeNodeKind.ModuleInstance
+                or SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance))
+            {
+                continue;
+            }
+
+            // yieldToForeground: false - this call IS the request the user is
+            // waiting for, so there is no foreground to yield to.
+            WalkBelow(file, child, cancellationToken, yieldToForeground: false);
+            parsed++;
+        }
+        return parsed;
     }
 }
 
@@ -2677,25 +2784,13 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         }
     }
 
-    /// <summary>
-    /// Parses every file of <paramref name="project"/> fully, bodies included,
-    /// so code that resolves cross-file references across the whole workspace
-    /// (<c>SimulationSetup</c>) sees every instantiation.
-    /// </summary>
-    /// <remarks>
-    /// Only the requests that genuinely need the whole design parsed call this;
-    /// the hierarchy tree does not (it walks what it shows, see
-    /// <see cref="StartHierarchyWalk"/>), because doing it there was what made
-    /// the first expand of a large workspace block for minutes.
-    /// </remarks>
-    internal static void EnsureProjectBuilt(InMemoryProject? project)
-    {
-        if (project == null) return;
-        foreach (ISystemVerilogFile file in project.Files)
-        {
-            if (file is InMemoryFile mem) mem.EnsureBuiltForResolve();
-        }
-    }
+    // NOTE: EnsureProjectBuilt used to live here. It parsed every file of a
+    // project fully so the simulation setup would "see every instantiation" -
+    // but a full FILE parse is not the same thing as a parsed INSTANCE tree: a
+    // VerilogInstanceItem only carries its parameter-overridden parse once it
+    // has been expanded, so the collector still missed everything below the
+    // levels the user happened to click. It was replaced by
+    // WalkAllHierarchiesToLeaves, which parses the hierarchy itself.
 
     /// <summary>
     /// Serialises the editor's Updater runs. The Updater swaps
@@ -3115,6 +3210,10 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private void BuildSymbols(
         string text, SystemVerilogCore.Parsing.VerilogParseMode parseMode)
     {
+        // Timed so the log shows how long a parse actually took. The clock read
+        // is two calls per parse, which is nothing next to the parse itself.
+        System.Diagnostics.Stopwatch stopwatch = System.Diagnostics.Stopwatch.StartNew();
+
         // The real parser is async but free of UI dependencies; the query
         // path is synchronous, so block here (no dispatcher => no deadlock).
         SystemVerilogCore.Verilog.ParsedDocument? parsedDoc =
@@ -3129,6 +3228,8 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // second, weaker parse.
         if (parsedDoc == null || parsedDoc.Root == null)
         {
+            SystemVerilogCore.Global.AppendLog(
+                $"parse {LogName}: no result", SystemVerilogCore.LogColor.Error);
             return;
         }
         _parsedDocument = parsedDoc;
@@ -3136,6 +3237,82 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // collect parse messages (errors / warnings / notices) as LSP
         // diagnostics; PushDiagnostics publishes them to the client
         SetDiagnostics(CollectDiagnostics(parsedDoc));
+
+        LogParseResult(parsedDoc, parseMode, stopwatch.Elapsed);
+    }
+
+    /// <summary>
+    /// Writes one line about the parse that just finished.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the log and not a diagnostic.</b> A parse SUCCEEDING is not a
+    /// problem, so it must not reach the Problems pane; but "which file was just
+    /// re-parsed, how long did it take, how many messages did it produce" is
+    /// exactly what a live tail is for. Only the summary goes here - the messages
+    /// themselves already travel as diagnostics.
+    /// </para>
+    /// <para>
+    /// Called from <see cref="BuildSymbols"/>, i.e. from whatever thread asked for
+    /// the parse. <see cref="SystemVerilogCore.Global.AppendLog(string,
+    /// SystemVerilogCore.LogColor)"/> is a lock-free enqueue, so this cannot stall
+    /// the parse or deadlock against <c>_buildLock</c> (which is held here).
+    /// </para>
+    /// </remarks>
+    private void LogParseResult(
+        SystemVerilogCore.Verilog.ParsedDocument parsedDoc,
+        SystemVerilogCore.Parsing.VerilogParseMode parseMode,
+        System.TimeSpan elapsed)
+    {
+        int errors = parsedDoc.ErrorCount;
+        int warnings = parsedDoc.WarningCount;
+
+        SystemVerilogCore.LogColor color = errors > 0
+            ? SystemVerilogCore.LogColor.Error
+            : warnings > 0 ? SystemVerilogCore.LogColor.Warning : SystemVerilogCore.LogColor.Success;
+
+        // Index-only is a different job (names and ports, bodies skipped), so it
+        // is labelled differently: otherwise "0 errors" on an index parse would
+        // look like the file had been fully checked. The flag is read from the
+        // field, not derived from the parse mode, because the index pass runs in
+        // LoadParse mode (it is the same parser, told to stop at the header).
+        string mode = _indexOnly
+            ? "index"
+            : parseMode switch
+            {
+                SystemVerilogCore.Parsing.VerilogParseMode.LoadParse => "load",
+                SystemVerilogCore.Parsing.VerilogParseMode.EditParse => "edit",
+                SystemVerilogCore.Parsing.VerilogParseMode.HierarchyParse => "hierarchy",
+                SystemVerilogCore.Parsing.VerilogParseMode.SingleHierParse => "block",
+                _ => "parse",
+            };
+
+        SystemVerilogCore.Global.AppendLog(
+            $"{mode} {LogName}: {errors} error(s), {warnings} warning(s), {elapsed.TotalMilliseconds:F0} ms",
+            color);
+    }
+
+    /// <summary>
+    /// How this file is named in the log: the workspace-relative name when there
+    /// is one, otherwise the last segment of the path / URI.
+    /// </summary>
+    /// <remarks>
+    /// <c>Name</c> is only filled in when the file sits under a workspace root
+    /// (the item tree sets it from the relative path), so a document opened
+    /// outside any folder - or one registered by a test with a bare
+    /// <c>file:///</c> URI - would otherwise log a blank name and be
+    /// indistinguishable from every other such file.
+    /// </remarks>
+    private string LogName
+    {
+        get
+        {
+            if (!string.IsNullOrEmpty(Name)) return Name;
+
+            string path = AbsolutePath ?? Id;
+            int slash = path.LastIndexOfAny(new[] { '/', '\\' });
+            return slash >= 0 && slash + 1 < path.Length ? path.Substring(slash + 1) : path;
+        }
     }
 
     /// <summary>

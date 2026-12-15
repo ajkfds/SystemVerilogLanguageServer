@@ -107,7 +107,46 @@ public sealed partial class LspHandler
             Rules = rules,
             // the legend the client must use for the semantic tokens provider
             TokenTypes = new List<string>(SemanticTokenTypes),
+            Tones = BuildToneTable(),
         };
+    }
+
+    /// <summary>
+    /// The palette keyed by TONE (<c>UiText.Tone</c>), for the server-described
+    /// UI: tone name → <c>#RRGGBB</c>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The key is the <c>VerilogColorType</c> member name in camelCase - the
+    /// exact spelling <see cref="SystemVerilogCore.Ui.UiText.Tone"/> serialises
+    /// to - so a renderer looks a run's colour up with no mapping table of its
+    /// own.
+    /// </para>
+    /// <para>
+    /// Built by iterating <c>VerilogColorPalette.All</c>, so a new palette slot
+    /// appears here without anyone remembering to add it, and the values come
+    /// from the same table the semantic-token rules use. One source, two
+    /// consumers.
+    /// </para>
+    /// <para>
+    /// Sent with BOTH <c>rtl/theme</c> (which the extension writes into the
+    /// editor's settings) and <c>rtl/ui/open</c> (which the webview needs, since
+    /// it cannot read <c>editor.semanticTokenColorCustomizations</c>). The form
+    /// path has to carry it because the webview bakes it into the page at load
+    /// time; asking for it separately would be a second round trip per form.
+    /// </para>
+    /// </remarks>
+    private static Dictionary<string, string> BuildToneTable()
+    {
+        Dictionary<string, string> tones = new();
+        foreach (SystemVerilogCore.Documents.VerilogColorType colorType
+                 in SystemVerilogCore.Documents.VerilogColorPalette.All)
+        {
+            string name = colorType.ToString();
+            string key = char.ToLowerInvariant(name[0]) + name.Substring(1);
+            tones[key] = SystemVerilogCore.Documents.VerilogColorPalette.ToHex(colorType);
+        }
+        return tones;
     }
 
     // NOTE: a ToHex(Avalonia.Media.Color) helper used to live here. The palette

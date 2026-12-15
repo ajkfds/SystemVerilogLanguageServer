@@ -75,24 +75,30 @@ public sealed partial class LspHandler
             ? kindProp.GetString() ?? string.Empty
             : string.Empty;
 
-        switch (kind)
+        object? result = kind switch
         {
-            case "autoConnect":
-                return OpenAutoConnect(parameters);
-            case "messages":
-                return OpenMessages(parameters);
-            case "snippetForm":
-                return OpenSnippetForm(parameters);
-            case SystemVerilogCore.Menus.NodePropertyFormBuilder.FormKind:
-                return OpenNodeProperty(parameters);
-            default:
-                return new UiOpenResultDto
-                {
-                    Message = string.IsNullOrEmpty(kind)
-                        ? "no form kind given"
-                        : "unknown form kind: " + kind,
-                };
+            "autoConnect" => OpenAutoConnect(parameters),
+            "messages" => OpenMessages(parameters),
+            "snippetForm" => OpenSnippetForm(parameters),
+            SystemVerilogCore.Menus.NodePropertyFormBuilder.FormKind =>
+                OpenNodeProperty(parameters),
+            _ => new UiOpenResultDto
+            {
+                Message = string.IsNullOrEmpty(kind)
+                    ? "no form kind given"
+                    : "unknown form kind: " + kind,
+            },
+        };
+
+        // The palette a coloured run needs, attached ONCE here rather than in
+        // every Open* method: a form is a tree of UiText nodes and any of them
+        // may carry a Tone, so the table is a property of the response, not of
+        // one form kind. The webview bakes it into the page while painting.
+        if (result is UiOpenResultDto dto)
+        {
+            dto.Tones = BuildToneTable();
         }
+        return result;
     }
 
     private object? OpenAutoConnect(JsonElement parameters)
@@ -427,6 +433,7 @@ public sealed partial class LspHandler
         {
             Tree = result.Tree,
             HostActions = ToWireActions(result.HostActions, session.File),
+            Tones = BuildToneTable(),
         };
     }
 
@@ -534,12 +541,37 @@ public sealed class UiOpenResultDto
     [JsonPropertyName("title")] public string? Title { get; set; }
     [JsonPropertyName("tree")] public UiNode? Tree { get; set; }
     [JsonPropertyName("message")] public string? Message { get; set; }
+
+    /// <summary>
+    /// Tone name → <c>#RRGGBB</c>, for the <see cref="UiText.Tone"/> values in
+    /// <see cref="Tree"/>.
+    /// </summary>
+    /// <remarks>
+    /// The webview cannot read <c>editor.semanticTokenColorCustomizations</c>, so
+    /// the palette a coloured run needs has to travel with the form. It is baked
+    /// into the page at load time (the renderer resolves tones while painting),
+    /// so sending it here costs nothing extra - the alternative is a second
+    /// request per form for a dozen constant strings.
+    /// </remarks>
+    [JsonPropertyName("tones")] public Dictionary<string, string> Tones { get; set; } = new();
 }
 
 /// <summary>The result of <c>rtl/ui/event</c>.</summary>
 public sealed class UiEventResultDto
 {
     [JsonPropertyName("tree")] public UiNode? Tree { get; set; }
+
+    /// <summary>
+    /// Tone name → <c>#RRGGBB</c>, for the <see cref="UiText.Tone"/> values in
+    /// <see cref="Tree"/>.
+    /// </summary>
+    /// <remarks>
+    /// The pane re-renders from this result (the Messages view posts a new tree
+    /// to the webview without reloading the page), so the palette has to travel
+    /// with every event result too - not only with the initial
+    /// <c>rtl/ui/open</c>.
+    /// </remarks>
+    [JsonPropertyName("tones")] public Dictionary<string, string> Tones { get; set; } = new();
 
     [JsonPropertyName("hostActions")]
     public List<UiWireAction> HostActions { get; set; } = new();

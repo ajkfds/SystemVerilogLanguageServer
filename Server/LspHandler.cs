@@ -2741,6 +2741,30 @@ public sealed class ThemeResult
 {
     [JsonPropertyName("rules")] public Dictionary<string, string> Rules { get; set; } = new();
     [JsonPropertyName("tokenTypes")] public List<string> TokenTypes { get; set; } = new();
+
+    /// <summary>
+    /// Tone name → <c>#RRGGBB</c>, for the server-described UI (<c>rtl/ui/*</c>).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A <see cref="SystemVerilogCore.Ui.UiText"/> can carry a
+    /// <see cref="SystemVerilogCore.Ui.UiText.Tone"/> - the parser's palette
+    /// slot for one run - and a webview cannot read
+    /// <c>editor.semanticTokenColorCustomizations</c>, so the same palette has to
+    /// travel a second time. Sending it here keeps ONE source: the values come
+    /// from <c>VerilogColorPalette</c>, the same table <see cref="Rules"/> is
+    /// built from.
+    /// </para>
+    /// <para>
+    /// <b>Why not let the client hard-code it.</b> The webview's palette would
+    /// then be a second copy of <c>CodeDrawStyle</c>, and a palette change would
+    /// recolour the editor and not the form. The keys are the
+    /// <c>VerilogColorType</c> member names in camelCase, which is exactly what
+    /// <see cref="SystemVerilogCore.Ui.UiText.Tone"/> serialises to, so a
+    /// renderer looks the tone up with no mapping.
+    /// </para>
+    /// </remarks>
+    [JsonPropertyName("tones")] public Dictionary<string, string> Tones { get; set; } = new();
 }
 
 public sealed class Diagnostic

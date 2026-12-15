@@ -38,6 +38,95 @@ internal sealed class MessageListController : IUiController
     private readonly Func<string, IReadOnlyList<MessageListEntry>> collect;
     private string scope;
 
+    /// <summary>
+    /// The form: built from items once per render, with the scope buttons and the
+    /// rows carrying their own handlers.
+    /// </summary>
+    /// <remarks>
+    /// The rows change with the diagnostics and the scope, so the form is rebuilt
+    /// per render (see <see cref="BuildForm"/>). That is the point of the item
+    /// layer: a row's click handler closes over its OWN entry, so nothing has to
+    /// encode an index into an id and parse it back.
+    /// </remarks>
+    /// <summary>
+    /// The form the client is currently showing.
+    /// </summary>
+    /// <remarks>
+    /// Kept between requests so a click is dispatched against the items the user
+    /// actually clicked, without collecting the diagnostics a second time just to
+    /// find them. <see cref="Build"/> refreshes it; <see cref="Handle"/> reuses it
+    /// and then refreshes, which is the same order a real UI framework uses
+    /// (dispatch against the live tree, then re-render from the new state).
+    /// </remarks>
+    private UiForm? rendered;
+
+    private UiForm BuildForm()
+    {
+        IReadOnlyList<MessageListEntry> ordered = Collect(scope);
+
+        UiForm form = new() { Title = "Messages" };
+
+        UiPanel scopeRow = form.Add(new UiPanel { Id = "scopeRow", Horizontal = true, Gap = 8 });
+        scopeRow.Items.Add(new UiLabel { Id = "scopeLabel", Text = "Scope:", Kind = UiTextKind.Muted });
+        scopeRow.Items.Add(ScopeButton("active", "Current file"));
+        scopeRow.Items.Add(ScopeButton("workspace", "Whole workspace"));
+
+        if (ordered.Count == 0)
+        {
+            form.Add(new UiLabel
+            {
+                Id = "empty",
+                Text = scope == "active"
+                    ? "no messages for the current file"
+                    : "no messages in the workspace",
+                Kind = UiTextKind.Muted,
+            });
+            return form;
+        }
+
+        form.Add(new UiLabel { Id = "counts", Text = BuildCounts(ordered), Kind = UiTextKind.Muted });
+
+        // The file name is only worth the width when the list spans files.
+        bool showFileName = scope != "active";
+        UiPanel rows = form.Add(new UiPanel { Id = "rows", Gap = 1 });
+        for (int i = 0; i < ordered.Count; i++)
+        {
+            rows.Items.Add(BuildRow(ordered[i], i, showFileName));
+        }
+        return form;
+    }
+
+    /// <summary>
+    /// One scope button. Its handler closes over the scope it switches to, so the
+    /// id no longer has to carry the value.
+    /// </summary>
+    private UiButtonItem ScopeButton(string target, string label)
+    {
+        UiButtonItem button = new()
+        {
+            Id = ScopeNodeId + ":" + target,
+            Label = label,
+            Style = scope == target ? UiStyle.Primary : UiStyle.Secondary,
+        };
+        button.Clicked = _ => scope = target;
+        return button;
+    }
+
+    /// <summary>
+    /// The entries for <paramref name="scope"/>, in the order the pane lists them:
+    /// errors first, then by file, then by line.
+    /// </summary>
+    private List<MessageListEntry> Collect(string scope)
+    {
+        IReadOnlyList<MessageListEntry> entries = collect(scope) ?? Array.Empty<MessageListEntry>();
+        return entries
+            .OrderBy(e => SeverityOrder(e.Severity))
+            .ThenBy(e => e.FileName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(e => e.Line)
+            .ThenBy(e => e.Character)
+            .ToList();
+    }
+
     /// <summary>One entry of the list, already resolved by the host.</summary>
     internal sealed class MessageListEntry
     {
@@ -72,75 +161,8 @@ internal sealed class MessageListController : IUiController
     /// <inheritdoc/>
     public UiNode Build()
     {
-        IReadOnlyList<MessageListEntry> entries = collect(scope) ?? Array.Empty<MessageListEntry>();
-
-        // Errors first, then by file, then by line: the editor's list order.
-        List<MessageListEntry> ordered = entries
-            .OrderBy(e => SeverityOrder(e.Severity))
-            .ThenBy(e => e.FileName, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(e => e.Line)
-            .ThenBy(e => e.Character)
-            .ToList();
-
-        UiStack root = new() { Id = "messages", Gap = 6 };
-
-        root.Children.Add(BuildScopeRow());
-
-        if (ordered.Count == 0)
-        {
-            root.Children.Add(new UiText
-            {
-                Id = "empty",
-                Text = scope == "active"
-                    ? "no messages for the current file"
-                    : "no messages in the workspace",
-                Kind = UiTextKind.Muted,
-            });
-            return root;
-        }
-
-        root.Children.Add(new UiText
-        {
-            Id = "counts",
-            Text = BuildCounts(ordered),
-            Kind = UiTextKind.Muted,
-        });
-
-        // The file name is only worth the width when the list spans files.
-        bool showFileName = scope != "active";
-        UiStack rows = new() { Id = "rows", Gap = 1 };
-        for (int i = 0; i < ordered.Count; i++)
-        {
-            rows.Children.Add(BuildRow(i, ordered[i], showFileName));
-        }
-        root.Children.Add(rows);
-        return root;
-    }
-
-    private UiNode BuildScopeRow()
-    {
-        UiStack row = new() { Id = "scopeRow", Horizontal = true, Gap = 8 };
-        row.Children.Add(new UiText
-        {
-            Id = "scopeLabel",
-            Text = "Scope:",
-            Kind = UiTextKind.Muted,
-        });
-        row.Children.Add(new UiButton
-        {
-            Id = ScopeNodeId + ":active",
-            Label = "Current file",
-            OnClick = ScopeNodeId + ":active",
-            Style = scope == "active" ? UiStyle.Primary : UiStyle.Secondary,
-        });
-        row.Children.Add(new UiButton
-        {
-            Id = ScopeNodeId + ":workspace",
-            Label = "Whole workspace",
-            OnClick = ScopeNodeId + ":workspace",
-            Style = scope == "workspace" ? UiStyle.Primary : UiStyle.Secondary,
-        });
-        return row;
+        rendered = BuildForm();
+        return rendered.Build();
     }
 
     /// <summary>
@@ -167,14 +189,13 @@ internal sealed class MessageListController : IUiController
     /// file, so repeating it only costs width).
     /// </para>
     /// </remarks>
-    private static UiNode BuildRow(int index, MessageListEntry entry, bool showFileName)
+    private UiItem BuildRow(MessageListEntry entry, int index, bool showFileName)
     {
-        UiStack row = new()
+        // A single column: the parts are one line of text, not columns.
+        UiPanel row = new()
         {
             Id = RowPrefix + index,
-            // A single column: the parts are one line of text, not columns.
             Horizontal = false,
-            OnClick = RowPrefix + index,
             Tooltip = entry.Uri,
         };
 
@@ -182,15 +203,41 @@ internal sealed class MessageListController : IUiController
         // A wrapped message splits mid-word and the next entry's glyph lands
         // somewhere in the middle of it, so the list stops being scannable.
         // It is a flag rather than a Kind so the severity colour survives.
-        row.Children.Add(new UiText
+        row.Items.Add(new UiLabel
         {
             Id = "sev:" + index,
             Text = BuildLine(entry, showFileName),
             Kind = SeverityTextKind(entry.Severity),
             NoWrap = true,
         });
+
+        // The click handler closes over ITS OWN entry, so "which message is this"
+        // needs no index in the id and no lookup at click time.
+        row.Clicked = _ => LastActions = new HostAction[]
+        {
+            // The client opens the file and scrolls to the entry; the decision of
+            // "where" is ours, the call is its.
+            new HostAction
+            {
+                Kind = "reveal",
+                Uri = entry.Uri,
+                Line = entry.Line,
+                Character = entry.Character,
+            },
+        };
         return row;
     }
+
+    /// <summary>
+    /// Host actions produced by the most recent <see cref="Handle"/>.
+    /// </summary>
+    /// <remarks>
+    /// A form handler cannot return anything (it is an <c>Action</c>), so what it
+    /// wants the host to DO is collected here and turned into the result. One
+    /// field rather than a queue: a click performs one thing, and <see cref="Handle"/>
+    /// clears it before dispatching.
+    /// </remarks>
+    private HostAction[]? LastActions;
 
     /// <summary>
     /// The row's text: <c>●[12] message</c>, or
@@ -213,7 +260,7 @@ internal sealed class MessageListController : IUiController
         return SeverityGlyph(entry.Severity) + "[" + location + "] " + entry.Message;
     }
 
-    private static string BuildCounts(List<MessageListEntry> entries)
+    private static string BuildCounts(IReadOnlyList<MessageListEntry> entries)
     {
         int errors = entries.Count(e => e.Severity == "error");
         int warnings = entries.Count(e => e.Severity == "warning");
@@ -255,51 +302,46 @@ internal sealed class MessageListController : IUiController
     };
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// The form owns the routing (which item was clicked, which has the focus), so
+    /// this only has to rebuild the items, let the form dispatch, and collect what
+    /// the handlers asked the host to do. The id parsing the old version did here -
+    /// <c>StartsWith("scope:")</c>, <c>int.TryParse</c> on a row index - is gone:
+    /// each handler already closes over the data it needs.
+    /// </remarks>
     public UiActionResult Handle(UiEvent uiEvent)
     {
         if (uiEvent == null) return UiActionResult.WithTree(Build());
 
+        LastActions = null;
         try
         {
-            if (uiEvent.Kind == "click" && uiEvent.NodeId != null)
-            {
-                if (uiEvent.NodeId.StartsWith(ScopeNodeId + ":", StringComparison.Ordinal))
-                {
-                    scope = NormalizeScope(uiEvent.NodeId.Substring(ScopeNodeId.Length + 1));
-                    return UiActionResult.WithTree(Build());
-                }
+            // Dispatch against the form the user is looking at (the one the last
+            // Build() produced), not a fresh one: building a second form would
+            // collect the diagnostics again, and a handler would be looked up in
+            // items nobody ever saw.
+            rendered ??= BuildForm();
+            rendered.Handle(uiEvent);
 
-                if (uiEvent.NodeId.StartsWith(RowPrefix, StringComparison.Ordinal)
-                    && int.TryParse(uiEvent.NodeId.AsSpan(RowPrefix.Length), out int index))
-                {
-                    IReadOnlyList<MessageListEntry> ordered = collect(scope) ?? Array.Empty<MessageListEntry>();
-                    List<MessageListEntry> sorted = ordered
-                        .OrderBy(e => SeverityOrder(e.Severity))
-                        .ThenBy(e => e.FileName, StringComparer.OrdinalIgnoreCase)
-                        .ThenBy(e => e.Line)
-                        .ThenBy(e => e.Character)
-                        .ToList();
-                    if (index >= 0 && index < sorted.Count)
-                    {
-                        MessageListEntry entry = sorted[index];
-                        // The client opens the file and scrolls to the entry; the
-                        // decision of "where" is ours, the call is its.
-                        return UiActionResult.WithActions(new HostAction
-                        {
-                            Kind = "reveal",
-                            Uri = entry.Uri,
-                            Line = entry.Line,
-                            Character = entry.Character,
-                        });
-                    }
-                }
+            // ALWAYS re-render after dispatching, never reuse the tree the form
+            // produced: a handler mutates the controller (the scope switch does), so
+            // the tree the form built while dispatching describes the state from
+            // BEFORE the click. Re-rendering is cheap by design - the wire carries
+            // the whole tree anyway.
+            UiNode tree = Build();
+
+            if (LastActions is { Length: > 0 } actions)
+            {
+                UiActionResult result = new() { Tree = tree };
+                result.HostActions.AddRange(actions);
+                return result;
             }
+            return UiActionResult.WithTree(tree);
         }
         catch (Exception)
         {
             // A form must never take the server down.
+            return UiActionResult.WithTree(Build());
         }
-
-        return UiActionResult.WithTree(Build());
     }
 }

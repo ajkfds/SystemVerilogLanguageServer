@@ -594,12 +594,6 @@ public sealed partial class LspHandler
                 },
                 i =>
                 {
-                    // A worker is where a nested build can deadlock: two workers
-                    // each building a file that instantiates the other's file.
-                    // Refusing the nested build here is what makes the pass
-                    // safe; a foreground request is not a worker and keeps the
-                    // lazy build (see InMemoryFile.MayBuildNow).
-                    using IDisposable pass = InMemoryFile.BeginParallelPass();
                     try
                     {
                         body(files[i]);

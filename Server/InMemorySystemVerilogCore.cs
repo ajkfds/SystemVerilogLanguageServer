@@ -2037,46 +2037,57 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private static readonly AsyncLocal<InMemoryFile?> _buildingFile = new();
 
     /// <summary>
-    /// True when the current execution context is a worker of a parallel
-    /// workspace pass (see <see cref="BeginParallelPass"/>), which is the only
-    /// place a nested build is refused.
-    /// </summary>
-    private static readonly AsyncLocal<bool> _inParallelPass = new();
-
-    /// <summary>
-    /// Marks the current execution context as a worker of a parallel pass, so a
-    /// name-space lookup made by a parse it starts does not nest a build of
-    /// another file. Returns a scope that restores the previous value.
-    /// </summary>
-    /// <remarks>
-    /// Called by the pass's worker body, so the flag flows into the parses that
-    /// worker starts and into nothing else. A foreground request is not a worker
-    /// and keeps the lazy build.
-    /// </remarks>
-    internal static IDisposable BeginParallelPass()
-    {
-        bool previous = _inParallelPass.Value;
-        _inParallelPass.Value = true;
-        return new ParallelPassScope(previous);
-    }
-
-    private sealed class ParallelPassScope : IDisposable
-    {
-        private readonly bool _previous;
-        public ParallelPassScope(bool previous) => _previous = previous;
-        public void Dispose() => _inParallelPass.Value = _previous;
-    }
-
-    /// <summary>
-    /// True when this file's build may run: either a nested build is allowed
-    /// here (not a parallel pass, or nothing is building), or the build in
-    /// progress IS this file (a legitimate re-entrant build - e.g.
+    /// True when this file's build may run: either nothing is building, or the
+    /// build in progress IS this file (a legitimate re-entrant build - e.g.
     /// <see cref="Rebuild"/> calling <see cref="EnsureBuilt"/> on itself).
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why this is not limited to a parallel pass.</b> It was, and that left
+    /// the same chain unbounded outside one: a Simulation-Setup walk
+    /// (<see cref="WalkAllHierarchiesToLeaves"/>) is not a pass, so parsing
+    /// <c>m0</c> resolved <c>m1</c>, which parsed <c>m1</c>, which resolved
+    /// <c>m2</c>, ... A 200-deep chain overflowed the stack. The recursion is
+    /// dangerous regardless of threading; only the SYMPTOM (deadlock vs stack
+    /// overflow) depends on it.
+    /// </para>
+    /// <para>
+    /// <b>What a foreground expand loses.</b> Listing <c>top</c>'s children
+    /// means resolving <c>mid</c>; if <c>mid</c> is not built, refusing the
+    /// build would leave the level empty. So the refusal is not absolute: the
+    /// nested build is allowed while
+    /// <see cref="MaxNestedBuildDepth"/> has not been reached, which is enough
+    /// for the one level an expand needs and short enough that a deep chain
+    /// cannot overflow. Past the limit the lookup answers from what the file
+    /// holds, and the pass that is running parses it.
+    /// </para>
+    /// </remarks>
     private bool MayBuildNow =>
-        !_inParallelPass.Value
-        || _buildingFile.Value is not { } outer
-        || ReferenceEquals(outer, this);
+        _buildingFile.Value is not { } outer
+        || ReferenceEquals(outer, this)
+        || _nestedBuildDepth.Value < MaxNestedBuildDepth;
+    // NOTE: _inParallelPass is no longer consulted here - the depth bound
+    // subsumes it. Kept so BeginParallelPass callers still compile; remove once
+    // confirmed unnecessary.
+
+    /// <summary>
+    /// How many nested builds deep a lookup may go before it answers from what
+    /// the declaring file already holds.
+    /// </summary>
+    /// <remarks>
+    /// One is what a foreground expand needs (resolve the child module so its
+    /// level can be listed). It is deliberately small: the point is to bound the
+    /// recursion, and every extra level is a parse the surrounding pass would
+    /// have done anyway.
+    /// </remarks>
+    private const int MaxNestedBuildDepth = 1;
+
+    /// <summary>
+    /// How many builds deep the current execution context is. Incremented by
+    /// <see cref="RunAsBuild"/> so <see cref="MayBuildNow"/> can bound the
+    /// recursion.
+    /// </summary>
+    private static readonly AsyncLocal<int> _nestedBuildDepth = new();
 
     /// <summary>
     /// Marks the current execution context as being inside <paramref name="body"/>
@@ -2087,7 +2098,9 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private void RunAsBuild(Action body)
     {
         InMemoryFile? previous = _buildingFile.Value;
+        int previousDepth = _nestedBuildDepth.Value;
         _buildingFile.Value = this;
+        _nestedBuildDepth.Value = previousDepth + 1;
         try
         {
             body();
@@ -2095,6 +2108,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         finally
         {
             _buildingFile.Value = previous;
+            _nestedBuildDepth.Value = previousDepth;
         }
     }
 

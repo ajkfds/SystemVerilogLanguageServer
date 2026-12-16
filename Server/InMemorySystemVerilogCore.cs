@@ -266,7 +266,17 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// task finishes them.
     /// </para>
     /// </remarks>
-    private System.Threading.CancellationTokenSource? _hierarchyWalkCancellation;
+    /// <summary>
+    /// The running background walks, keyed by what supersedes what (see
+    /// <see cref="StartHierarchyWalk"/>).
+    /// </summary>
+    /// <remarks>
+    /// Several may run at once: a walk of one subtree must not stop a walk of
+    /// an unrelated one. Only the entries sharing a key supersede each other.
+    /// </remarks>
+    private readonly System.Collections.Generic.Dictionary<
+        string, System.Threading.CancellationTokenSource> _hierarchyWalkCancellations =
+        new(StringComparer.Ordinal);
     private readonly object _hierarchyWalkLock = new();
 
     /// <summary>
@@ -454,17 +464,49 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// </remarks>
     internal bool BackgroundHierarchyWalkEnabled { get; set; }
 
-    internal void StartHierarchyWalk(HierarchyWalkRoot root)
+    /// <summary>
+    /// Starts the background walk below <paramref name="root"/>.
+    /// </summary>
+    /// <param name="root">The node whose subtree is walked.</param>
+    /// <param name="cancelKey">
+    /// Which walks supersede which. A new walk cancels the walks registered
+    /// under the SAME key and leaves the others running. Defaults to the root
+    /// URI, i.e. "one walk per file".
+    /// </param>
+    /// <remarks>
+    /// <para>
+    /// <b>Why a key and not one global cancellation.</b> There used to be a
+    /// single CTS, so starting ANY walk cancelled the previous one. Two
+    /// UNRELATED subtrees then killed each other: measured, a walk of
+    /// <c>a0 -&gt; ... -&gt; a149</c> stopped part-way when a walk of
+    /// <c>b0 -&gt; ... -&gt; b149</c> started, and neither file's tree was
+    /// complete. Cancelling is only correct for the walks the new one actually
+    /// makes stale - the ones on the same subtree.
+    /// </para>
+    /// <para>
+    /// The default key is the root URI because that is the supersede unit a
+    /// click has: clicking around ONE tree should abandon the walk it replaced
+    /// (cheap clicking along a deep tree), while a walk started for a different
+    /// file has no reason to die.
+    /// </para>
+    /// </remarks>
+    internal void StartHierarchyWalk(HierarchyWalkRoot root, string? cancelKey = null)
     {
         if (!BackgroundHierarchyWalkEnabled) return;
+
+        string key = string.IsNullOrEmpty(cancelKey) ? root.Uri : cancelKey;
 
         System.Threading.CancellationTokenSource cancellation;
         lock (_hierarchyWalkLock)
         {
-            _hierarchyWalkCancellation?.Cancel();
-            _hierarchyWalkCancellation?.Dispose();
+            // Cancel only the walks under the same key (see the remarks).
+            if (_hierarchyWalkCancellations.TryGetValue(key, out var previous))
+            {
+                previous.Cancel();
+                previous.Dispose();
+            }
             cancellation = new System.Threading.CancellationTokenSource();
-            _hierarchyWalkCancellation = cancellation;
+            _hierarchyWalkCancellations[key] = cancellation;
         }
 
         System.Threading.CancellationToken token = cancellation.Token;
@@ -493,9 +535,13 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             {
                 lock (_hierarchyWalkLock)
                 {
-                    if (ReferenceEquals(_hierarchyWalkCancellation, cancellation))
+                    // Remove only OUR entry: a newer walk under the same key has
+                    // already replaced it, and removing that one would leave a
+                    // running walk with no handle to cancel.
+                    if (_hierarchyWalkCancellations.TryGetValue(key, out var current)
+                        && ReferenceEquals(current, cancellation))
                     {
-                        _hierarchyWalkCancellation = null;
+                        _hierarchyWalkCancellations.Remove(key);
                     }
                 }
                 cancellation.Dispose();
@@ -535,9 +581,23 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     {
         lock (_hierarchyWalkLock)
         {
-            _hierarchyWalkCancellation?.Cancel();
-            _hierarchyWalkCancellation?.Dispose();
-            _hierarchyWalkCancellation = null;
+            // Every walk, not just one: an edit invalidates whatever any walk is
+            // doing, whatever key it was started under.
+            foreach (var cancellation in _hierarchyWalkCancellations.Values)
+            {
+                cancellation.Cancel();
+                cancellation.Dispose();
+            }
+            _hierarchyWalkCancellations.Clear();
+        }
+    }
+
+    /// <summary>How many background walks are running right now (for tests).</summary>
+    internal int RunningHierarchyWalkCount
+    {
+        get
+        {
+            lock (_hierarchyWalkLock) return _hierarchyWalkCancellations.Count;
         }
     }
 

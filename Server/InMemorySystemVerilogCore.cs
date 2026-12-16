@@ -1797,7 +1797,14 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         {
             instanceParsedDocuments[instanceKey] = parsedDocument;
         }
+        // Only a real parse reaches here (a cache hit returns before it), so
+        // this is the count of instance parses that actually ran. For tests.
+        System.Threading.Interlocked.Increment(ref _instanceParseCount);
     }
+
+    /// <summary>How many instance parses this file actually ran (for tests).</summary>
+    internal int InstanceParseCount => System.Threading.Volatile.Read(ref _instanceParseCount);
+    private int _instanceParseCount;
 
     public void ClearInstanceParsedDocuments()
     {
@@ -2741,10 +2748,31 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             instantiation.ParameterOverrides;
         if (string.IsNullOrEmpty(moduleName) || overrides == null) return null;
 
-        // Same reason as ParseSystemVerilog: the instance result is recorded on
-        // the plugin file, which is where InstanceTextFile.ParsedDocument reads
-        // it back from (keyed by module name + parameter overrides).
+        // Reuse the parse result this (file, module, overrides) triple already
+        // produced.
         //
+        // <b>This is the cache the editor had and this host had stopped
+        // reading.</b> The result is stored per KEY
+        // (<c>ParsedDocument.KeyGenerator</c>: file path + module name +
+        // parameter overrides), not per instance NODE, so two instances of the
+        // same module with the same overrides - a diamond, a fan-out, the same
+        // block instantiated from twenty places - share ONE parse result. The
+        // table was already being WRITTEN by
+        // <see cref="SystemVerilogCore.Parsing.ParseEngine.ParseInstanceAsync"/>;
+        // nothing read it back, so every node re-parsed the same content. That
+        // is what made a walk of a fan-out design take super-linearly long.
+        //
+        // The key deliberately excludes the node: the same key means the same
+        // content, so the result is interchangeable.
+        string key = SystemVerilogCore.Verilog.ParsedDocument.KeyGenerator(
+            source, moduleName, overrides);
+        if (((SystemVerilogCore.Documents.IVerilogSourceFile)source)
+                .GetInstancedParsedDocument(key) is SystemVerilogCore.Verilog.ParsedDocument cached
+            && IsInstanceParseFresh(cached, source))
+        {
+            return cached;
+        }
+
         // The token is what makes a superseded hierarchy walk stop inside a
         // module: an instance parse IS the walk's unit of work, so checking the
         // token only between levels left one whole module parse unavoidable
@@ -2757,6 +2785,23 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             cancellationToken,
             source.CodeDocument as SystemVerilogCore.Documents.IVerilogTextDocument)
             .GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// Whether a cached instance parse still describes <paramref name="source"/>.
+    /// </summary>
+    /// <remarks>
+    /// The cache key is (path, module, overrides) - none of which changes when
+    /// the TEXT does, so an edited dependency would otherwise keep serving its
+    /// previous instantiations. The parsed document carries the text it was
+    /// parsed from, so comparing that is the check.
+    /// </remarks>
+    private static bool IsInstanceParseFresh(
+        SystemVerilogCore.Verilog.ParsedDocument cached, InMemoryFile source)
+    {
+        string? text = cached.VerilogDocument?.CreateString();
+        if (text == null) return false;
+        return string.Equals(text, source.CodeDocumentText, StringComparison.Ordinal);
     }
 
     /// <summary>

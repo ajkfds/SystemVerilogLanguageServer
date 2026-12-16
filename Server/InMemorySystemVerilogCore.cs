@@ -2002,11 +2002,21 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// <para>
     /// <b>How it is prevented without giving up the lazy build.</b> While a file
     /// is building, a lookup that would have to build a DIFFERENT file answers
-    /// from whatever that file currently holds instead of building it. The lazy
-    /// build itself is untouched: outside a build (hover, completion,
-    /// definition, an expand) a lookup still parses the declaring file exactly
-    /// as before. Only the NESTED case changes, and the nested case was never
-    /// wanted - the outer pass is about to parse that file anyway.
+    /// from whatever that file currently holds instead of building it. Only the
+    /// NESTED case changes; a lookup outside a build (hover, completion,
+    /// definition, an expand) still parses the declaring file exactly as before.
+    /// </para>
+    /// <para>
+    /// <b>The guard applies only to a parallel pass</b>
+    /// (<see cref="BeginParallelPass"/>). A foreground expand legitimately needs
+    /// the nested build: listing <c>top</c>'s children means resolving
+    /// <c>mid</c>, and if <c>mid</c> had not been parsed yet the level would
+    /// come out empty (that is what
+    /// <c>WorkspaceHierarchyTests.ExpandBeforeBackgroundParseFinishes_ShowsInstances</c>
+    /// pins). A deadlock, on the other hand, needs BOTH sides to be nested
+    /// builders - i.e. two workers of the same pass - so limiting the guard to
+    /// the pass removes the deadlock and keeps the lazy behaviour everywhere
+    /// else.
     /// </para>
     /// <para>
     /// <b>Why an async-local and not a field.</b> Same reason as
@@ -2016,10 +2026,10 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// chain "this parse and the parses it caused" sees it.
     /// </para>
     /// <para>
-    /// <b>What it costs.</b> A file that refers to a module declared in a file
-    /// that had not been built yet now reports "unfound module" on that pass
-    /// instead of resolving it. That is what the two-pass design is for: the
-    /// workspace pass re-parses the files that still report errors
+    /// <b>What it costs.</b> Inside a parallel pass, a file that refers to a
+    /// module declared in a file that had not been built yet reports "unfound
+    /// module" instead of resolving it. That is what the two-pass design is for:
+    /// the pass re-parses the files that still report errors
     /// (<c>RebuildIfHasErrors</c>) once every file has been registered. The
     /// result is the same; only the moment it resolves moves.
     /// </para>
@@ -2027,12 +2037,46 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private static readonly AsyncLocal<InMemoryFile?> _buildingFile = new();
 
     /// <summary>
-    /// True when this file's build may run: either nothing is building, or the
-    /// build in progress IS this file (a legitimate re-entrant build - e.g.
+    /// True when the current execution context is a worker of a parallel
+    /// workspace pass (see <see cref="BeginParallelPass"/>), which is the only
+    /// place a nested build is refused.
+    /// </summary>
+    private static readonly AsyncLocal<bool> _inParallelPass = new();
+
+    /// <summary>
+    /// Marks the current execution context as a worker of a parallel pass, so a
+    /// name-space lookup made by a parse it starts does not nest a build of
+    /// another file. Returns a scope that restores the previous value.
+    /// </summary>
+    /// <remarks>
+    /// Called by the pass's worker body, so the flag flows into the parses that
+    /// worker starts and into nothing else. A foreground request is not a worker
+    /// and keeps the lazy build.
+    /// </remarks>
+    internal static IDisposable BeginParallelPass()
+    {
+        bool previous = _inParallelPass.Value;
+        _inParallelPass.Value = true;
+        return new ParallelPassScope(previous);
+    }
+
+    private sealed class ParallelPassScope : IDisposable
+    {
+        private readonly bool _previous;
+        public ParallelPassScope(bool previous) => _previous = previous;
+        public void Dispose() => _inParallelPass.Value = _previous;
+    }
+
+    /// <summary>
+    /// True when this file's build may run: either a nested build is allowed
+    /// here (not a parallel pass, or nothing is building), or the build in
+    /// progress IS this file (a legitimate re-entrant build - e.g.
     /// <see cref="Rebuild"/> calling <see cref="EnsureBuilt"/> on itself).
     /// </summary>
     private bool MayBuildNow =>
-        _buildingFile.Value is not { } outer || ReferenceEquals(outer, this);
+        !_inParallelPass.Value
+        || _buildingFile.Value is not { } outer
+        || ReferenceEquals(outer, this);
 
     /// <summary>
     /// Marks the current execution context as being inside <paramref name="body"/>

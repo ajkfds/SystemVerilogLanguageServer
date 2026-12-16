@@ -477,12 +477,10 @@ public sealed partial class LspHandler
     /// table.</item>
     /// </list>
     /// <para>
-    /// <b>What is deliberately NOT parallelised.</b> The <b>full</b> parse
-    /// (<see cref="ParseFiles"/>) stays sequential for now: it resolves
-    /// cross-file references, so the order the files land in the name spaces
-    /// changes what each one can resolve, and its two-pass "re-parse what still
-    /// has errors" step depends on that order. The index pass only registers
-    /// NAMES, which is order-independent.
+    /// The <b>full</b> parse (<see cref="ParseFiles"/>) is parallel too, on the
+    /// same grounds: its pass 1 may leave a cross-file reference unresolved and
+    /// pass 2 re-parses whatever still reports an error once every file has been
+    /// registered, so the order within pass 1 does not decide the outcome.
     /// </para>
     /// <para>
     /// <b>The lock-order hazard, and what actually makes this pass safe.</b>
@@ -509,17 +507,29 @@ public sealed partial class LspHandler
     /// hung forever with as few as TWO files.
     /// </para>
     /// <para>
-    /// The pass is safe now because the build no longer re-enters itself: the
-    /// reference walk uses the table-only lookup
-    /// (<see cref="InMemoryFile"/>.<c>FindDeclarationInTable</c>). <b>Keep it
-    /// that way</b> - anything added to <c>BuildSymbols</c> must not call a
-    /// getter that builds. The invariant that makes the pass safe is "an index
-    /// parse touches only its own file", not "the parse mode skips bodies".
+    /// Two separate fixes make the pass safe, and both are needed:
+    /// </para>
+    /// <list type="number">
+    /// <item>the build no longer re-enters itself - the reference walk uses the
+    /// table-only lookup
+    /// (<see cref="InMemoryFile"/>.<c>FindDeclarationInTable</c>);</item>
+    /// <item>a build no longer nests a build of ANOTHER file - a name-space
+    /// lookup made while one file is building answers from what the declaring
+    /// file already holds instead of parsing it
+    /// (<c>InMemoryFile._buildingFile</c>). Without this, two files that
+    /// instantiate each other deadlock on the very first pass, because the
+    /// index pass has already registered every name so the lookups hit.</item>
+    /// </list>
+    /// <para>
+    /// <b>Keep both.</b> Anything added to <c>BuildSymbols</c> must not call a
+    /// getter that builds, and the invariant that makes the pass safe is "a
+    /// build touches only its own file" - not "the parse mode skips bodies".
     /// </para>
     /// <para>
-    /// One worker per core, capped so a huge workspace cannot start thousands
-    /// of tasks: the work is one header scan per file, so the queue is drained
-    /// fast and the cap only matters for scheduling overhead.
+    /// One worker per core, capped by the file count (see
+    /// <see cref="RunPerFile"/>), so a huge workspace cannot start thousands of
+    /// tasks: the work is one header scan per file, so the queue is drained fast
+    /// and the cap only matters for scheduling overhead.
     /// </para>
     /// </remarks>
     internal static void IndexFilesForTest(IReadOnlyList<InMemoryFile> files, CancellationToken cancellationToken)
@@ -527,25 +537,49 @@ public sealed partial class LspHandler
 
     /// <summary>
     /// The initial index pass. <see cref="IndexFilesForTest"/> is the same call
-    /// for the test suite: this stage is the one that runs in parallel, so its
-    /// contract is pinned directly rather than through <c>initialize</c>.
+    /// for the test suite: this stage runs in parallel, so its contract is
+    /// pinned directly rather than through <c>initialize</c>.
     /// </summary>
     private static void IndexFiles(IReadOnlyList<InMemoryFile> files, CancellationToken cancellationToken)
     {
-        if (files.Count == 0)
-        {
-            Console.Error.WriteLine("workspace: 0 SystemVerilog/Verilog files indexed");
-            return;
-        }
+        int indexed = RunPerFile(files, "index", f => f.EnsureIndexBuilt(), cancellationToken);
+        if (indexed < 0) return;   // cancelled: RunPerFile already reported it
+        Console.Error.WriteLine($"workspace: {files.Count} SystemVerilog/Verilog files indexed");
+    }
 
-        // One worker per core, but never more workers than files (a 3-file
-        // workspace should not boot 12) and never zero.
+    /// <summary>
+    /// Runs <paramref name="body"/> once per file, on as many workers as there
+    /// are cores (capped by the file count).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why a throwing file does not abandon the rest.</b> One unparsable
+    /// file must not leave the whole workspace unparsed (the tree would then
+    /// show nothing at all), so a per-file failure is collected and reported as
+    /// a count instead of escaping. Cancellation is the one exception that does
+    /// propagate: the caller asked for it, and the remaining files are parsed
+    /// lazily on expansion, which is exactly the state a sequential pass would
+    /// have left.
+    /// </para>
+    /// <para>
+    /// <b>One worker per core, but never more workers than files</b> (a 3-file
+    /// workspace should not boot 12) and never zero.
+    /// </para>
+    /// </remarks>
+    /// <param name="stage">Name used in the log lines ("index" / "parse").</param>
+    /// <returns>
+    /// The number of files that ran, or -1 when the pass was cancelled.
+    /// </returns>
+    private static int RunPerFile(
+        IReadOnlyList<InMemoryFile> files,
+        string stage,
+        Action<InMemoryFile> body,
+        CancellationToken cancellationToken)
+    {
+        if (files.Count == 0) return 0;
+
         int workerCount = Math.Min(files.Count, Math.Max(1, Environment.ProcessorCount));
 
-        // Parallel.For over the INDEX would be enough, but the loop is written
-        // with an explicit partition so a throwing file cannot abandon the rest:
-        // one unparsable file must not leave the whole workspace unindexed (the
-        // tree would then show nothing at all).
         System.Collections.Concurrent.ConcurrentQueue<Exception>? failures = null;
 
         try
@@ -560,9 +594,15 @@ public sealed partial class LspHandler
                 },
                 i =>
                 {
+                    // A worker is where a nested build can deadlock: two workers
+                    // each building a file that instantiates the other's file.
+                    // Refusing the nested build here is what makes the pass
+                    // safe; a foreground request is not a worker and keeps the
+                    // lazy build (see InMemoryFile.MayBuildNow).
+                    using IDisposable pass = InMemoryFile.BeginParallelPass();
                     try
                     {
-                        files[i].EnsureIndexBuilt();
+                        body(files[i]);
                     }
                     catch (OperationCanceledException)
                     {
@@ -576,12 +616,12 @@ public sealed partial class LspHandler
         }
         catch (OperationCanceledException)
         {
-            // The caller gave up (initialize was cancelled). Some files are
-            // indexed and the rest are parsed lazily on expansion, which is
-            // exactly the state a non-parallel pass would have left.
+            // The caller gave up (initialize was cancelled, or a newer request
+            // superseded this one). Whatever was done stays done and the rest is
+            // parsed lazily on expansion.
             Console.Error.WriteLine(
-                $"workspace: index cancelled after {files.Count} file(s) were queued");
-            return;
+                $"workspace: {stage} cancelled after {files.Count} file(s) were queued");
+            return -1;
         }
 
         if (failures is { Count: > 0 })
@@ -590,10 +630,10 @@ public sealed partial class LspHandler
                 ? sample?.Message ?? string.Empty
                 : string.Empty;
             Console.Error.WriteLine(
-                $"workspace: {failures.Count} of {files.Count} file(s) failed to index: {first}");
+                $"workspace: {failures.Count} of {files.Count} file(s) failed to {stage}: {first}");
         }
 
-        Console.Error.WriteLine($"workspace: {files.Count} SystemVerilog/Verilog files indexed");
+        return files.Count;
     }
 
     // NOTE: the eager-parse threshold used to be a private const here. It is
@@ -823,29 +863,56 @@ public sealed partial class LspHandler
     }
 
     /// <summary>
-    /// Two-pass parse of <paramref name="files"/>: the first pass registers
-    /// every file's building blocks, the second re-parses the files that still
-    /// report errors so cross-file references resolve now that every
-    /// dependency is registered.
+    /// Two-pass parse of <paramref name="files"/>, both passes in parallel: the
+    /// first registers every file's building blocks, the second re-parses the
+    /// files that still report errors so cross-file references resolve now that
+    /// every dependency is registered.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why pass 1 can be parallel.</b> It used to be sequential on the
+    /// grounds that "it resolves cross-file references, so the order the files
+    /// land in the name spaces changes what each one can resolve". That is true
+    /// of the RESULT, but the two passes are what make it harmless: pass 1 is
+    /// allowed to leave references unresolved, and pass 2 - which runs only
+    /// after pass 1 has registered everything - is what resolves them. Ordering
+    /// within pass 1 therefore does not decide the outcome.
+    /// </para>
+    /// <para>
+    /// <b>What made it safe.</b> Not the above, on its own: a name-space lookup
+    /// BUILDS the declaring file, so two files instantiating each other used to
+    /// start a build of each other and deadlock (see <c>_buildingFile</c> in
+    /// <c>InMemoryFile</c>). That nested build is now refused, which is what
+    /// this pass relies on. <b>Do not parallelise this without that guard.</b>
+    /// </para>
+    /// <para>
+    /// <b>Pass 2 stays per-file-parallel, not dependency-ordered.</b> It
+    /// re-parses whatever still has errors; a file whose dependency was not
+    /// registered in time is simply re-parsed again here. The dependency-ordered
+    /// "upward" pass the editor used (ParseHierarchy) resolves in one sweep; this
+    /// converges in two, which is cheaper than maintaining an order and is what
+    /// the sequential version already did.
+    /// </para>
+    /// </remarks>
+    internal static void ParseFilesForTest(
+        IReadOnlyList<InMemoryFile> files, CancellationToken cancellationToken)
+        => ParseFiles(files, cancellationToken);
+
+    /// <summary>
+    /// The two-pass full parse. <see cref="ParseFilesForTest"/> is the same call
+    /// for the test suite: the passes run in parallel, so their contract is
+    /// pinned directly rather than through <c>initialize</c>.
     /// </summary>
     private static void ParseFiles(IReadOnlyList<InMemoryFile> files, CancellationToken cancellationToken)
     {
         // pass 1: parse every file fully. ForceBuild is a no-op on an
         // already-parsed file, so this promotes the index-only ones (the first
         // load) and leaves the rest alone.
-        foreach (InMemoryFile file in files)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            file.EnsureBuiltForResolve();
-        }
+        if (RunPerFile(files, "parse", f => f.EnsureBuiltForResolve(), cancellationToken) < 0) return;
 
         // pass 2: re-parse the files that still report errors so cross-file
         // references resolve now that every dependency is registered.
-        foreach (InMemoryFile file in files)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            file.RebuildIfHasErrors();
-        }
+        if (RunPerFile(files, "re-parse", f => f.RebuildIfHasErrors(), cancellationToken) < 0) return;
 
         Console.Error.WriteLine($"workspace: {files.Count} SystemVerilog/Verilog files parsed");
     }

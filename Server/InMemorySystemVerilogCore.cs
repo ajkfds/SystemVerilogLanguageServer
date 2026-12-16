@@ -1984,12 +1984,89 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
+    /// The file whose build the CURRENT execution context is inside, or null
+    /// outside a build.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>What this prevents.</b> A parse resolves cross-file names through the
+    /// project name spaces, and a name-space lookup reads the declaring file's
+    /// <see cref="ParsedDocument"/> - a getter that BUILDS that file. So parsing
+    /// file A can start a build of file B, which can start a build of A again.
+    /// While that is merely wasteful in a sequential pass, in a parallel one it
+    /// deadlocks: A holds A's <c>_buildLock</c> and waits for B's, B holds B's
+    /// and waits for A's - an ABBA deadlock. It needs only TWO files that
+    /// instantiate each other, and it triggers as soon as the index pass has
+    /// registered every name (before that the lookups simply miss).
+    /// </para>
+    /// <para>
+    /// <b>How it is prevented without giving up the lazy build.</b> While a file
+    /// is building, a lookup that would have to build a DIFFERENT file answers
+    /// from whatever that file currently holds instead of building it. The lazy
+    /// build itself is untouched: outside a build (hover, completion,
+    /// definition, an expand) a lookup still parses the declaring file exactly
+    /// as before. Only the NESTED case changes, and the nested case was never
+    /// wanted - the outer pass is about to parse that file anyway.
+    /// </para>
+    /// <para>
+    /// <b>Why an async-local and not a field.</b> Same reason as
+    /// <see cref="_walkToken"/>: builds run concurrently on several threads, and
+    /// a plain field would make every other thread look like it is inside this
+    /// build. An async-local is per logical execution context, so exactly the
+    /// chain "this parse and the parses it caused" sees it.
+    /// </para>
+    /// <para>
+    /// <b>What it costs.</b> A file that refers to a module declared in a file
+    /// that had not been built yet now reports "unfound module" on that pass
+    /// instead of resolving it. That is what the two-pass design is for: the
+    /// workspace pass re-parses the files that still report errors
+    /// (<c>RebuildIfHasErrors</c>) once every file has been registered. The
+    /// result is the same; only the moment it resolves moves.
+    /// </para>
+    /// </remarks>
+    private static readonly AsyncLocal<InMemoryFile?> _buildingFile = new();
+
+    /// <summary>
+    /// True when this file's build may run: either nothing is building, or the
+    /// build in progress IS this file (a legitimate re-entrant build - e.g.
+    /// <see cref="Rebuild"/> calling <see cref="EnsureBuilt"/> on itself).
+    /// </summary>
+    private bool MayBuildNow =>
+        _buildingFile.Value is not { } outer || ReferenceEquals(outer, this);
+
+    /// <summary>
+    /// Marks the current execution context as being inside <paramref name="body"/>
+    /// building THIS file, so a name-space lookup it causes does not start a
+    /// build of another file. Restores the previous scope even when the build
+    /// throws or is cancelled.
+    /// </summary>
+    private void RunAsBuild(Action body)
+    {
+        InMemoryFile? previous = _buildingFile.Value;
+        _buildingFile.Value = this;
+        try
+        {
+            body();
+        }
+        finally
+        {
+            _buildingFile.Value = previous;
+        }
+    }
+
+    /// <summary>
     /// Lazily runs the lightweight parser on the document text. Skipped when
     /// symbols were registered manually (AddSymbol), so callers that build
     /// the symbol table themselves keep full control.
     /// </summary>
     private void EnsureBuilt()
     {
+        // A lookup made from inside another file's build must not nest a build
+        // of this one (see _buildingFile): return what this file already has.
+        // The caller is a name-space resolution that handles a null / partial
+        // answer, and the pass that is running will build this file itself.
+        if (!MayBuildNow) return;
+
         // Serialise the build: a large workspace is parsed in the background at
         // initialize, and the hierarchy expand path may call EnsureBuilt on the
         // same file concurrently. Without the lock a second caller could return
@@ -2011,7 +2088,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             _indexOnly = false;
             try
             {
-                BuildSymbols(_codeDocument.GetText());
+                RunAsBuild(() => BuildSymbols(_codeDocument.GetText()));
             }
             catch (OperationCanceledException)
             {
@@ -2090,13 +2167,15 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     {
         if (_manualSymbols) return;
         if (_built) return;
+        if (!MayBuildNow) return;
 
         lock (_buildLock)
         {
             if (_built || _manualSymbols) return;
             _built = true;
             _indexOnly = true;
-            BuildSymbols(_codeDocument.GetText(), SystemVerilogCore.Parsing.VerilogParseMode.LoadParse);
+            RunAsBuild(() => BuildSymbols(
+                _codeDocument.GetText(), SystemVerilogCore.Parsing.VerilogParseMode.LoadParse));
         }
     }
 
@@ -2124,11 +2203,20 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             SystemVerilogCore.Verilog.ParsedDocument? parsed;
             try
             {
-                parsed = ParseSystemVerilog(
-                        _codeDocument.GetText(),
-                        SystemVerilogCore.Parsing.VerilogParseMode.HierarchyParse,
-                        cancellationToken)
-                    .GetAwaiter().GetResult();
+                InMemoryFile? previousBuild = _buildingFile.Value;
+                _buildingFile.Value = this;
+                try
+                {
+                    parsed = ParseSystemVerilog(
+                            _codeDocument.GetText(),
+                            SystemVerilogCore.Parsing.VerilogParseMode.HierarchyParse,
+                            cancellationToken)
+                        .GetAwaiter().GetResult();
+                }
+                finally
+                {
+                    _buildingFile.Value = previousBuild;
+                }
             }
             catch (OperationCanceledException)
             {
@@ -2289,6 +2377,13 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     internal void Rebuild()
     {
         if (_manualSymbols) return;
+
+        // Refuse BEFORE the clears below: this method empties the tables and
+        // then relies on EnsureBuilt to refill them, so if the build were
+        // skipped (it is, inside another file's build - see _buildingFile) the
+        // file would be left cleared with nothing rebuilt. A nested caller gets
+        // the previous result instead, which is what it would have read anyway.
+        if (!MayBuildNow) return;
 
         // Same lock as EnsureBuilt: a background workspace parse and a didChange
         // rebuild must not interleave (one could clear the lists while the other
@@ -3761,10 +3856,19 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             // Same reason as ParseSystemVerilog: the instance node the click path
             // walks is an editor item built from the plugin file, so the parse has
             // to register that file (see the note there).
-            parsed = SystemVerilogCore.Parsing.ParseEngine.ParseInstanceAsync(
-                CodeDocumentText, this, moduleName, overrides, null,
-                _codeDocument as SystemVerilogCore.Documents.IVerilogTextDocument)
-                .GetAwaiter().GetResult();
+            InMemoryFile? previousBuild = _buildingFile.Value;
+            _buildingFile.Value = this;
+            try
+            {
+                parsed = SystemVerilogCore.Parsing.ParseEngine.ParseInstanceAsync(
+                    CodeDocumentText, this, moduleName, overrides, null,
+                    _codeDocument as SystemVerilogCore.Documents.IVerilogTextDocument)
+                    .GetAwaiter().GetResult();
+            }
+            finally
+            {
+                _buildingFile.Value = previousBuild;
+            }
         }
         catch (Exception ex)
         {

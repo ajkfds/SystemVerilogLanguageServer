@@ -449,22 +449,150 @@ public sealed partial class LspHandler
     /// <summary>
     /// Builds the building-block index of every file in
     /// <paramref name="files"/>: one entry per module / interface / package,
-    /// with the bodies skipped.
+    /// with the bodies skipped. <b>In parallel.</b>
     /// </summary>
     /// <remarks>
+    /// <para>
     /// This is the hierarchy view's first load. It answers "which names does
     /// this file declare", which is all the tree shows before a node is
     /// clicked, and costs a header scan per file instead of a full parse - the
     /// difference between a tree that appears and one that does not on a
     /// project with many files and instances.
+    /// </para>
+    /// <para>
+    /// <b>Why this one is safe to parallelise.</b> Each file's index parse
+    /// touches only its own state (<see cref="InMemoryFile"/>'s buffer, symbol
+    /// tables and <c>_buildLock</c>), and the two things it DOES share are
+    /// already thread-safe by construction:
+    /// </para>
+    /// <list type="bullet">
+    /// <item>the project name spaces it registers into
+    /// (<c>DefinitionNameSpace</c> / <c>PackageNameSpace</c> /
+    /// <c>UnitNameSpace</c>) are <c>RegisterNameSpace</c>, which takes a
+    /// <c>ReaderWriterLockSlim</c> around every register / lookup, and its
+    /// <c>WeakReferenceDictionary</c> is a <c>ConcurrentDictionary</c>;</item>
+    /// <item>the rule-set lookup every parse performs
+    /// (<c>VerilogProjectSettings.GetRuleSet</c>) is explicitly written for
+    /// "parsing runs on background threads", with a scan lock and a snapshot
+    /// table.</item>
+    /// </list>
+    /// <para>
+    /// <b>What is deliberately NOT parallelised.</b> The <b>full</b> parse
+    /// (<see cref="ParseFiles"/>) stays sequential for now: it resolves
+    /// cross-file references, so the order the files land in the name spaces
+    /// changes what each one can resolve, and its two-pass "re-parse what still
+    /// has errors" step depends on that order. The index pass only registers
+    /// NAMES, which is order-independent.
+    /// </para>
+    /// <para>
+    /// <b>The lock-order hazard, and what actually makes this pass safe.</b>
+    /// A name-space lookup (<c>DefinitionNameSpace.Get</c>) resolves through
+    /// <c>FindRootNamedElement</c>, which reads the declaring file's
+    /// <c>ParsedDocument</c> - and that getter BUILDS the file if it has not
+    /// been built. Two files that look each other up can therefore each hold
+    /// their own <c>_buildLock</c> and wait for the other: a classic ABBA
+    /// deadlock.
+    /// </para>
+    /// <para>
+    /// <b>This is not hypothetical - it happened.</b> An earlier version of
+    /// this comment argued the hazard could not arise, because a
+    /// <see cref="SystemVerilogCore.Parsing.VerilogParseMode.LoadParse"/> parse
+    /// stops at each building-block HEADER and never resolves another file.
+    /// That reasoning missed a step: the index parse ends in
+    /// <see cref="InMemoryFile.BuildSymbols"/>, whose reference walk used to
+    /// look its declaration up through <c>FindDeclarationByName</c> - a call
+    /// that goes through <c>EnsureBuilt</c> and therefore re-entered the build.
+    /// For an index-parsed file <c>EnsureBuilt</c> does not return early (an
+    /// index parse is not "built"), so it ran a second, FULL parse from inside
+    /// the first one. That full parse does resolve cross-file names, and two
+    /// files instantiating each other deadlocked on the spot - the index pass
+    /// hung forever with as few as TWO files.
+    /// </para>
+    /// <para>
+    /// The pass is safe now because the build no longer re-enters itself: the
+    /// reference walk uses the table-only lookup
+    /// (<see cref="InMemoryFile"/>.<c>FindDeclarationInTable</c>). <b>Keep it
+    /// that way</b> - anything added to <c>BuildSymbols</c> must not call a
+    /// getter that builds. The invariant that makes the pass safe is "an index
+    /// parse touches only its own file", not "the parse mode skips bodies".
+    /// </para>
+    /// <para>
+    /// One worker per core, capped so a huge workspace cannot start thousands
+    /// of tasks: the work is one header scan per file, so the queue is drained
+    /// fast and the cap only matters for scheduling overhead.
+    /// </para>
     /// </remarks>
+    internal static void IndexFilesForTest(IReadOnlyList<InMemoryFile> files, CancellationToken cancellationToken)
+        => IndexFiles(files, cancellationToken);
+
+    /// <summary>
+    /// The initial index pass. <see cref="IndexFilesForTest"/> is the same call
+    /// for the test suite: this stage is the one that runs in parallel, so its
+    /// contract is pinned directly rather than through <c>initialize</c>.
+    /// </summary>
     private static void IndexFiles(IReadOnlyList<InMemoryFile> files, CancellationToken cancellationToken)
     {
-        foreach (InMemoryFile file in files)
+        if (files.Count == 0)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            file.EnsureIndexBuilt();
+            Console.Error.WriteLine("workspace: 0 SystemVerilog/Verilog files indexed");
+            return;
         }
+
+        // One worker per core, but never more workers than files (a 3-file
+        // workspace should not boot 12) and never zero.
+        int workerCount = Math.Min(files.Count, Math.Max(1, Environment.ProcessorCount));
+
+        // Parallel.For over the INDEX would be enough, but the loop is written
+        // with an explicit partition so a throwing file cannot abandon the rest:
+        // one unparsable file must not leave the whole workspace unindexed (the
+        // tree would then show nothing at all).
+        System.Collections.Concurrent.ConcurrentQueue<Exception>? failures = null;
+
+        try
+        {
+            Parallel.For(
+                0,
+                files.Count,
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = workerCount,
+                    CancellationToken = cancellationToken,
+                },
+                i =>
+                {
+                    try
+                    {
+                        files[i].EnsureIndexBuilt();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;   // cancellation is not a per-file failure
+                    }
+                    catch (Exception ex)
+                    {
+                        (failures ??= new()).Enqueue(ex);
+                    }
+                });
+        }
+        catch (OperationCanceledException)
+        {
+            // The caller gave up (initialize was cancelled). Some files are
+            // indexed and the rest are parsed lazily on expansion, which is
+            // exactly the state a non-parallel pass would have left.
+            Console.Error.WriteLine(
+                $"workspace: index cancelled after {files.Count} file(s) were queued");
+            return;
+        }
+
+        if (failures is { Count: > 0 })
+        {
+            string first = failures.TryPeek(out Exception? sample)
+                ? sample?.Message ?? string.Empty
+                : string.Empty;
+            Console.Error.WriteLine(
+                $"workspace: {failures.Count} of {files.Count} file(s) failed to index: {first}");
+        }
+
         Console.Error.WriteLine($"workspace: {files.Count} SystemVerilog/Verilog files indexed");
     }
 

@@ -3474,6 +3474,29 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
+    /// Whatever parse result this file currently holds, <b>without</b> building
+    /// it first.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <see cref="ParsedDocument"/> is a getter that parses: asking an
+    /// index-parsed file for it PROMOTES the file to a full parse, and that
+    /// full parse resolves cross-file names through the project name spaces,
+    /// which builds the files it names. A caller that wants to inspect what the
+    /// index pass produced therefore cannot use it - reading it changes the very
+    /// state it wants to observe (and, on a project whose files instantiate each
+    /// other, cascades into parsing the whole workspace).
+    /// </para>
+    /// <para>
+    /// Same rule as <see cref="TreeShape"/>: a reader that must not trigger a
+    /// parse reads the field. Null means "not parsed yet", which is a different
+    /// answer from "parsed and empty" - callers that care check
+    /// <see cref="IsIndexOnly"/> alongside.
+    /// </para>
+    /// </remarks>
+    internal SystemVerilogCore.Verilog.ParsedDocument? PeekParsedDocument => _parsedDocument;
+
+    /// <summary>
     /// What a mouse-over popup at <paramref name="index"/> should show, from
     /// <c>ParsedDocument.GetHintContent</c>, or null when there is nothing.
     /// </summary>
@@ -4039,7 +4062,21 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // never saw - so "find references" returned nothing. Reuse the existing
         // element and only make one when the declaration is not a registered
         // member (a local variable inside a statement, say).
-        InMemoryElement? declaration = FindDeclarationByName(dataObject.Name);
+        //
+        // The lookup must be the TABLE-ONLY one: this runs INSIDE the build
+        // (BuildSymbols -> BuildSymbolsFromParsedDocument -> here), i.e. while
+        // _buildLock is already held. FindDeclarationByName would call
+        // EnsureBuilt, which takes that same lock again - reentrant on this
+        // thread, but it re-runs BuildSymbols for a file that is only
+        // INDEX-parsed (an index parse is not "built" as far as EnsureBuilt is
+        // concerned), so the reference walk triggered a second, FULL parse from
+        // inside the first one. That nested parse resolves cross-file names
+        // through the project name spaces, which reads the declaring file's
+        // ParsedDocument - and that getter builds it. Two files doing this to
+        // each other therefore each held their own _buildLock and waited for
+        // the other: the parallel index pass deadlocked on any two files that
+        // instantiate each other.
+        InMemoryElement? declaration = FindDeclarationInTable(dataObject.Name);
         if (declaration == null
             && dataObject.DefinedReference is { } definedRef && definedRef.Length > 0)
         {
@@ -4535,6 +4572,27 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     internal InMemoryElement? FindDeclarationByName(string name)
     {
         EnsureBuilt();
+        return FindDeclarationInTable(name);
+    }
+
+    /// <summary>
+    /// The same lookup as <see cref="FindDeclarationByName"/>, but <b>without</b>
+    /// building the file first.
+    /// </summary>
+    /// <remarks>
+    /// <b>Callers inside a build must use this one.</b>
+    /// <see cref="FindDeclarationByName"/> goes through <see cref="EnsureBuilt"/>,
+    /// which takes <c>_buildLock</c> and - for a file that is only INDEX parsed -
+    /// re-runs <see cref="BuildSymbols"/>. Called from the reference walk that
+    /// runs at the END of <see cref="BuildSymbols"/>, that re-entered the build:
+    /// the index parse promoted itself to a full parse, which resolves cross-file
+    /// names through the project name spaces, which reads the declaring file's
+    /// <see cref="ParsedDocument"/> getter, which builds that file. Two files
+    /// instantiating each other then each held their own <c>_buildLock</c> and
+    /// waited for the other - an ABBA deadlock that hung the whole index pass.
+    /// </remarks>
+    private InMemoryElement? FindDeclarationInTable(string name)
+    {
         if (_byName.TryGetValue(name, out var list))
         {
             foreach (InMemoryElement e in list)

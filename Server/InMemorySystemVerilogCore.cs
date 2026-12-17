@@ -892,7 +892,58 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
                 parsed += WalkFileToLeaves(file, cancellationToken);
             }
         }
+
+        ReparseUnresolved(projects, cancellationToken);
         return parsed;
+    }
+
+    /// <summary>
+    /// Re-parses every file that still reports an unresolved instantiation, so
+    /// the answer describes the design rather than the order it was parsed in.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why this is needed even after the walk.</b> A parse records the names
+    /// it could not resolve in <c>ParsedDocument.UnfoundModules</c>, and that list
+    /// is <b>never cleared</b> by a later pass - only a NEW parse result replaces
+    /// it. A file parsed before the file that declares its dependency therefore
+    /// keeps reporting "unfound module" for the rest of the session, and
+    /// Simulation Setup prints those entries verbatim.
+    /// </para>
+    /// <para>
+    /// The walk itself does not fix it: <see cref="WalkFileToLeaves"/> calls
+    /// <see cref="InMemoryFile.EnsureBuiltForResolve"/>, which is a no-op for a
+    /// file that already has a full parse. So the first file of the design is
+    /// parsed while its dependencies are still unparsed, records them as unfound,
+    /// and nothing ever revisits that decision.
+    /// </para>
+    /// <para>
+    /// By now every file has been parsed, so a second pass resolves what the
+    /// first could not. This is the same two-pass idea as the workspace parse
+    /// (<c>ParseFiles</c>), applied where it matters: the walk visits files in
+    /// walk order, which is not dependency order.
+    /// </para>
+    /// </remarks>
+    private static void ReparseUnresolved(
+        IReadOnlyList<InMemoryProject> projects, System.Threading.CancellationToken cancellationToken)
+    {
+        foreach (InMemoryProject project in projects)
+        {
+            foreach (InMemoryFile file in project.FilesInternal)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Read the field, not the getter: asking for the parse result
+                // builds the file, and this pass must not start parses of its own.
+                SystemVerilogCore.Verilog.ParsedDocument? parsed = file.PeekParsedDocument;
+                if (parsed == null) continue;
+                if (parsed.UnfoundModules.Count == 0) continue;
+
+                // A full parse of the current text: this is what replaces the
+                // parse result (and with it the stale unfound list).
+                file.Rebuild();
+            }
+        }
     }
 
     /// <summary>

@@ -58,9 +58,8 @@ public sealed partial class LspHandler
             InstancePath = instancePath,
             WorkspaceRelativePath = ReadString(parameters, "relativePath"),
             FsPath = ReadString(parameters, "fsPath"),
-            DirPath = ReadString(parameters, "fsPath") is string p && p.Length > 0
-                ? System.IO.Path.GetDirectoryName(p)
-                : null,
+            DirPath = ResolveMenuDirPath(
+                ReadString(parameters, "kind"), ReadString(parameters, "fsPath")),
             SimulationSetupText = BuildSimulationSetupText,
         };
 
@@ -116,9 +115,7 @@ public sealed partial class LspHandler
             InstancePath = instancePath,
             WorkspaceRelativePath = relativePath,
             FsPath = fsPath,
-            DirPath = string.IsNullOrEmpty(fsPath)
-                ? null
-                : System.IO.Path.GetDirectoryName(fsPath),
+            DirPath = ResolveMenuDirPath(kind, fsPath),
             SimulationSetupText = BuildSimulationSetupText,
         };
 
@@ -436,6 +433,36 @@ public sealed partial class LspHandler
         }
 
         sb.Append('\n');
+    }
+
+    /// <summary>
+    /// The directory a menu row should act on for a node: the node itself when
+    /// it IS a folder, otherwise the directory that contains it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why this is not just <c>GetDirectoryName</c>.</b> Create File / Create
+    /// Folder / Create Source File put the new file "in this directory", so a
+    /// FOLDER node has to answer with its own path. Taking the parent of every
+    /// node put the file beside the folder instead of inside it - the reported
+    /// "Add on a folder creates the file in the folder's parent".
+    /// </para>
+    /// <para>
+    /// A file / instance node keeps the old behaviour: the new file goes beside
+    /// it, because there is no "inside" a file.
+    /// </para>
+    /// </remarks>
+    private static string? ResolveMenuDirPath(string? kind, string? fsPath)
+    {
+        if (string.IsNullOrEmpty(fsPath)) return null;
+
+        if (string.Equals(kind, "folder", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(kind, "project", StringComparison.OrdinalIgnoreCase))
+        {
+            return fsPath;
+        }
+
+        return System.IO.Path.GetDirectoryName(fsPath);
     }
 
     /// <summary>Reads an optional string property, or null when absent / not a string.</summary>

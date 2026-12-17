@@ -302,7 +302,7 @@ public sealed partial class LspHandler
             InstancePath = StringOrNull(parameters, "instancePath"),
             WorkspaceRelativePath = relativePath,
             FsPath = fsPath,
-            DirPath = string.IsNullOrEmpty(fsPath) ? null : Path.GetDirectoryName(fsPath),
+            DirPath = ResolveMenuDirPath(kind, fsPath),
             SimulationSetupText = BuildSimulationSetupText,
         };
     }

@@ -1100,6 +1100,35 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         return false;
     }
 
+    /// <summary>
+    /// The workspace root that actually contains <paramref name="absolutePath"/>,
+    /// or null when it is under none of them.
+    /// </summary>
+    /// <remarks>
+    /// <b>Nearest wins.</b> A project may own nested roots (a folder added
+    /// inside another), and a file belongs to the innermost one - that is the
+    /// root its relative path is expressed against, and therefore the one an
+    /// <c>include</c> has to be resolved within.
+    /// </remarks>
+    internal string? GetOwningRoot(string? absolutePath)
+    {
+        if (string.IsNullOrEmpty(absolutePath)) return null;
+
+        string? best = null;
+        int bestLength = -1;
+        foreach (string root in WorkspaceRoots)
+        {
+            string trimmed = InMemorySystemVerilogCore.TrimRootPath(root);
+            if (!IsUnderRoot(absolutePath, trimmed)) continue;
+            if (trimmed.Length > bestLength)
+            {
+                best = trimmed;
+                bestLength = trimmed.Length;
+            }
+        }
+        return best;
+    }
+
     // ---- SystemVerilogCore.Projects.IVerilogProject -------------------
 
     string SystemVerilogCore.Projects.IVerilogProject.Name => Name;
@@ -1213,8 +1242,24 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         string relativePath)
     {
         string normalized = relativePath.Replace('\\', '/').TrimStart('/');
+
+        // <b>Search only the root the INCLUDING file lives under.</b> A project
+        // can own several workspace roots (a multi-root workspace adds folders
+        // to one project), and a project-relative path is only unique WITHIN a
+        // root: "defs.vh" means "the defs.vh beside this file's root", not "any
+        // defs.vh in any folder this project owns". Resolving across roots let a
+        // file in folder B `include "defs.vh"` and silently pick up folder A's
+        // defs.vh - a cross-project reference through a directive that has no
+        // way to spell one.
+        //
+        // The root is the one that actually contains the including file, which is
+        // what makes the answer independent of the order WorkspaceRoots happens
+        // to be in.
+        string? includingPath = _currentIncludeRoot;
         foreach (InMemoryFile file in _files.Values)
         {
+            if (!IsUnderRoot(file.AbsolutePath, includingPath)) continue;
+
             string? candidate = GetProjectRelativePath(file.AbsolutePath);
             if (candidate == null) continue;
             if (string.Equals(
@@ -1225,6 +1270,55 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
             }
         }
         return null;
+    }
+
+    /// <summary>
+    /// The root the file currently being parsed lives under, or null when there
+    /// is no parse in progress.
+    /// </summary>
+    /// <remarks>
+    /// Set by <see cref="InMemoryFile.BuildSymbols"/> around the parse so include
+    /// resolution can stay inside that root. An async-local because several files
+    /// parse concurrently and the value is per parse, not per project.
+    /// </remarks>
+    private static readonly System.Threading.AsyncLocal<string?> _includeRoot =
+        new();
+
+    /// <summary>The root of the parse running on this context, or null.</summary>
+    private string? _currentIncludeRoot => _includeRoot.Value;
+
+    /// <summary>Marks the root <paramref name="rootPath"/> for the duration of a parse.</summary>
+    internal static IDisposable BeginIncludeRoot(string? rootPath)
+    {
+        string? previous = _includeRoot.Value;
+        _includeRoot.Value = rootPath;
+        return new IncludeRootScope(previous);
+    }
+
+    private sealed class IncludeRootScope : IDisposable
+    {
+        private readonly string? _previous;
+        public IncludeRootScope(string? previous) => _previous = previous;
+        public void Dispose() => _includeRoot.Value = _previous;
+    }
+
+    /// <summary>
+    /// True when <paramref name="absolutePath"/> is inside <paramref name="rootPath"/>.
+    /// </summary>
+    /// <remarks>
+    /// A null root answers true: with no parse in progress there is nothing to
+    /// narrow against, and refusing every include would be worse than the
+    /// cross-root match this guard exists to prevent.
+    /// </remarks>
+    private static bool IsUnderRoot(string? absolutePath, string? rootPath)
+    {
+        if (string.IsNullOrEmpty(rootPath)) return true;
+        if (string.IsNullOrEmpty(absolutePath)) return false;
+
+        string normalizedRoot =
+            InMemorySystemVerilogCore.TrimRootPath(rootPath)
+            + Path.DirectorySeparatorChar;
+        return absolutePath.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -3009,11 +3103,51 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // An instance is expandable when the block it instantiates declares a
         // further instantiation that resolves, which is exactly what the builder
         // will turn into children.
-        if (node is SystemVerilogCore.Data.VerilogInstanceItem { InstancedBuildingBlock: { } instanced })
+        // <b>Not resolved / not parsed yet means "unknown", not "no children".</b>
+        // An instance node knows the module NAME it stands for, but resolving
+        // that name to a block - and reading the block's instantiations - needs
+        // the declaring file's BODY. Both are missing while the dependency is
+        // still index-parsed or not parsed at all, which is the normal state for
+        // a level listed right after a click (the background pass has not
+        // reached it yet). Answering "no children" there hides the expand arrow
+        // on a node that does have them, and the user then has no way to open
+        // that level at all.
+        //
+        // This is the same rule HasHierarchyChildren already applies to a FILE:
+        // an unparsed body advertises itself as expandable, and expanding it is
+        // what parses it.
+        if (node is not SystemVerilogCore.Data.VerilogInstanceItem instance) return false;
+
+        // An instance that resolves to a known block: answer from its body.
+        if (instance.InstancedBuildingBlock is { } instanced)
         {
+            if (!IsBuildingBlockBodyParsed(instanced)) return true;
             return HasResolvableChildInstantiation(instanced);
         }
-        return false;
+
+        // Not resolved yet. It may well have children once the declaring file is
+        // parsed, and it cannot be told apart from one that has none, so it is
+        // advertised as expandable - expanding it is what parses the file.
+        return true;
+    }
+
+    /// <summary>
+    /// Whether the file that declares <paramref name="block"/> has parsed its
+    /// bodies (so the block's instantiation list is meaningful).
+    /// </summary>
+    /// <remarks>
+    /// Reads the parse result through the contract rather than the host's file
+    /// type: an index parse DOES assign a parse result (names and ports), so the
+    /// presence of one is not the question - whether the body was parsed is.
+    /// A block from an index-parsed file has no instantiations recorded because
+    /// the body was skipped, which is indistinguishable from "declares none"
+    /// unless it is asked here.
+    /// </remarks>
+    private static bool IsBuildingBlockBodyParsed(
+        SystemVerilogCore.Verilog.BuildingBlocks.BuildingBlock block)
+    {
+        if (block.File is not InMemoryFile file) return true;   // not this host's
+        return !file.IsIndexOnly && file.PeekParsedDocument?.Root != null;
     }
 
     private static string? DescribeTreeNode(IVerilogTreeNode node)
@@ -3583,6 +3717,13 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private void BuildSymbols(
         string text, SystemVerilogCore.Parsing.VerilogParseMode parseMode)
     {
+        // Scope `include resolution to THIS file's workspace root for the
+        // duration of the parse. A project can own several roots, and a
+        // project-relative path is only unique within one, so without this a
+        // file in folder B could `include "defs.vh"` and pick up folder A's copy.
+        // See ResolveIncludeSourceFile.
+        using IDisposable includeScope = InMemoryProject.BeginIncludeRoot(
+            ProjectOwner?.GetOwningRoot(AbsolutePath));
         // Timed so the log shows how long a parse actually took. The clock read
         // is two calls per parse, which is nothing next to the parse itself.
         System.Diagnostics.Stopwatch stopwatch = System.Diagnostics.Stopwatch.StartNew();

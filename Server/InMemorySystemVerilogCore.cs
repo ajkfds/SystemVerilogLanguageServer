@@ -870,9 +870,18 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     internal int WalkAllHierarchiesToLeaves(
         IReadOnlyList<InMemoryProject> projects,
         InMemoryFile? first,
-        System.Threading.CancellationToken cancellationToken)
+        System.Threading.CancellationToken cancellationToken,
+        bool parseAllItems = false)
     {
+        // "Parse All Items" ignores the re-parse request flags for this pass, so
+        // every item is parsed even where the propagation did not reach. The
+        // scope is restored on the way out (including on cancellation).
+        using IDisposable? allItems = parseAllItems
+            ? InMemoryFile.IgnoreReparseRequests()
+            : null;
+
         int parsed = 0;
+        LastWalkFileCount = 0;
 
         // The clicked file first (see the remarks), then every other file of
         // every project. The instance tree of one file can reach another
@@ -896,6 +905,19 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         ReparseUnresolved(projects, cancellationToken);
         return parsed;
     }
+
+    /// <summary>
+    /// How many files the last whole-design walk actually visited, for the tests
+    /// that pin the re-parse-request saving.
+    /// </summary>
+    /// <remarks>
+    /// <b>Why a counter is needed at all.</b> The saving is a skipped TRAVERSAL,
+    /// not a skipped parse: the instance cache already makes a repeated parse
+    /// cheap, so a test that only counts instance parses cannot tell a pass that
+    /// walked everything from one that walked nothing. This is the observable
+    /// that can.
+    /// </remarks>
+    internal int LastWalkFileCount { get; private set; }
 
     /// <summary>
     /// Re-parses every file that still reports an unresolved instantiation, so
@@ -956,6 +978,29 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// </remarks>
     private int WalkFileToLeaves(InMemoryFile file, System.Threading.CancellationToken cancellationToken)
     {
+        // A file this pass has ALREADY walked to its leaves, whose text has not
+        // changed since, has nothing for this pass to do: re-walking it would
+        // re-derive a tree that is already there.
+        //
+        // The condition is the marker and NOT "it has no children asking for a
+        // parse". An empty subtree is ambiguous: it is what a leaf module looks
+        // like AND what a file nobody has expanded yet looks like, so skipping
+        // on it would leave a whole design unparsed - which is exactly the bug
+        // this guard first shipped with. `IsInstanceTreeCurrent` is set only
+        // after a walk actually reached the leaves of this file, so it
+        // distinguishes the two.
+        //
+        // "Parse All Items" ignores this (IgnoreReparseRequest) - see
+        // WalkAllHierarchiesToLeaves.
+        if (!InMemoryFile.IgnoreReparseRequest
+            && !file.IsIndexOnly
+            && !file.ReparseRequested
+            && file.IsInstanceTreeCurrent)
+        {
+            return 0;
+        }
+        LastWalkFileCount++;
+
         // The file's own bodies first: an index parse registered the block names
         // and skipped them, so there is nothing below to walk yet.
         file.EnsureBuiltForResolve();
@@ -983,6 +1028,11 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             WalkBelow(file, child, cancellationToken, yieldToForeground: false);
             parsed++;
         }
+
+        // The whole file is at its leaves for the current text, so a later pass
+        // may skip it (see IsInstanceTreeCurrent). Only reached when no
+        // cancellation was thrown, which is what makes the marker trustworthy.
+        file.MarkInstanceTreeCurrent();
         return parsed;
     }
 }
@@ -1006,6 +1056,35 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     SystemVerilogCore.Projects.IVerilogProject
 {
     private readonly ConcurrentDictionary<string, InMemoryFile> _files = new();
+
+    /// <summary>
+    /// How many times this project's file set or any of its files' text changed.
+    /// </summary>
+    /// <remarks>
+    /// <b>The unit is the project because the project is the name-space unit.</b>
+    /// An edit can change what another file in the SAME project resolves to (a
+    /// module that was unfound, a parameter that changed a width), and cannot
+    /// change another project's - so this is exactly the scope in which a
+    /// recorded <see cref="InMemoryFile.IsInstanceTreeCurrent"/> marker goes
+    /// stale.
+    /// </remarks>
+    private long _textChangeGeneration;
+
+    /// <summary>The current value of <see cref="_textChangeGeneration"/>.</summary>
+    internal long TextChangeGeneration =>
+        System.Threading.Interlocked.Read(ref _textChangeGeneration);
+
+    /// <summary>
+    /// Expires every <see cref="InMemoryFile.IsInstanceTreeCurrent"/> marker in
+    /// this project.
+    /// </summary>
+    /// <remarks>
+    /// Called when something other than one file's own text changes what an
+    /// instance tree resolves to: an edit to any file of the project, and a file
+    /// entering or leaving it.
+    /// </remarks>
+    internal void InvalidateInstanceTrees() =>
+        System.Threading.Interlocked.Increment(ref _textChangeGeneration);
 
     /// <summary>
     /// The parser settings this host presents (the plugin's, with the
@@ -1522,6 +1601,11 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
             return existing;
         }
 
+        // A file ARRIVING changes what other files' instantiations resolve to
+        // (a module that was "unfound" may now exist), so the recorded
+        // "tree is current" markers are stale even though no text changed.
+        InvalidateInstanceTrees();
+
         InMemoryFile file = new(id, absolutePath, isSystemVerilog, text, version);
         file.ProjectOwner = this;
         _files[id] = file;
@@ -1717,6 +1801,10 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         if (_files.TryRemove(id, out InMemoryFile? removed))
         {
             RemoveItemTreeEntry(removed);
+            // A file leaving the project changes what other files' modules
+            // resolve to, so every recorded "this file's tree is current" marker
+            // is stale even though no text changed.
+            InvalidateInstanceTrees();
         }
     }
 
@@ -2480,6 +2568,69 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     internal bool IsIndexOnly => _built && _indexOnly;
 
+    /// <summary>The generation a walk's marker was recorded at.</summary>
+    private long _instanceTreeGeneration = -1;
+
+    /// <summary>
+    /// Expires every recorded <see cref="IsInstanceTreeCurrent"/> marker of this
+    /// file's project.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Called when something other than this file's own text changes what an
+    /// instance tree resolves to: an edit to ANOTHER file (an instance is parsed
+    /// from the file that DECLARES the block, not from the file that instantiates
+    /// it) and a file entering or leaving the project.
+    /// </para>
+    /// <para>
+    /// <b>Scoped to the project, not the process.</b> A project is the name-space
+    /// unit, so it is also the unit inside which an edit can change a
+    /// resolution. A process-wide counter would make every keystroke in one
+    /// workspace invalidate every other workspace's markers - the saving would
+    /// disappear for anyone with two folders open, and unrelated tests would
+    /// invalidate each other.
+    /// </para>
+    /// <para>
+    /// A <c>// @project</c> reference reaches into ANOTHER project, which this
+    /// does not see. That is one of the propagation misses the "Parse All Items"
+    /// row exists for, and it errs the safe way: a missed invalidation serves a
+    /// stale tree only until that row is used, whereas the reverse (walking
+    /// everything on every edit) is what the flag is meant to prevent.
+    /// </para>
+    /// </remarks>
+    internal void InvalidateInstanceTrees() => ProjectOwner?.InvalidateInstanceTrees();
+
+    /// <summary>
+    /// True when a whole-design walk has already taken this file down to its
+    /// leaves, and no file's text has changed since, so another pass has nothing
+    /// to do here.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why this is a marker and not a question about the tree.</b> The
+    /// obvious test - "does any item below this file still ask for a parse" -
+    /// cannot tell a leaf module (no children at all) from a file nobody has
+    /// walked yet, and both answer "nothing to do". A deep chain would then be
+    /// left unparsed after its first file, which is exactly what happened when
+    /// this guard was first written that way.
+    /// </para>
+    /// <para>
+    /// <b>Why the generation is part of the answer.</b> Marking the tree current
+    /// is only meaningful for the text it was built from. An edit to a
+    /// DEPENDENCY leaves this file's own text and flag untouched but invalidates
+    /// the instance nodes below it, so the marker has to expire on any edit -
+    /// see <see cref="_textChangeGeneration"/>.
+    /// </para>
+    /// <para>
+    /// <see cref="IgnoreReparseRequest"/> ("Parse All Items") does not consult it
+    /// at all.
+    /// </para>
+    /// </remarks>
+    internal bool IsInstanceTreeCurrent =>
+        _instanceTreeGeneration >= 0
+        && ProjectOwner is { } owner
+        && _instanceTreeGeneration == owner.TextChangeGeneration;
+
     /// <summary>
     /// Builds the file's building-block index: one header per module /
     /// interface / package, with the bodies skipped.
@@ -2642,6 +2793,98 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             _built = false;
             _indexOnly = false;
             _cachedTokens = null;
+        }
+
+        // Any edit invalidates every recorded "this file's tree is current"
+        // marker in the project, not just this file's: an instance below ANOTHER
+        // file is parsed from the file that declares the block, so an edit here
+        // can be the only signal that that other file's tree is stale.
+        InvalidateInstanceTrees();
+
+        // The text changed, so this file's own parse is out of date AND so is
+        // every item below it (each one stands for a block of this file, parsed
+        // with its own parameter overrides).
+        //
+        // The propagation goes DOWN from the file node, which is the item this
+        // object IS: an item holds a weak reference UP to its source file (see
+        // VerilogItem.SourceItem), so the file can reach its own subtree without
+        // the tree having to be searched.
+        RequestReparseForItems();
+    }
+
+    /// <summary>
+    /// When true, a parse ignores <see cref="SystemVerilogCore.Data.VerilogItem.ReparseRequested"/>
+    /// and re-parses regardless.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>The escape hatch.</b> The flag is set by propagation, and propagation
+    /// can miss: an edit that changes a file's exports, a project that was not
+    /// parsed yet when the edit landed, a node created after the request. Rather
+    /// than trying to make the propagation complete - which is a much harder
+    /// problem than the saving is worth - the "Parse All Items" menu row turns
+    /// this on for its pass and re-parses everything.
+    /// </para>
+    /// <para>
+    /// An async-local rather than a field: several files parse concurrently and
+    /// the setting belongs to ONE pass, not to the project.
+    /// </para>
+    /// </remarks>
+    private static readonly System.Threading.AsyncLocal<bool> _ignoreReparseRequest = new();
+
+    /// <summary>True when the current pass ignores the re-parse request flags.</summary>
+    internal static bool IgnoreReparseRequest => _ignoreReparseRequest.Value;
+
+    /// <summary>
+    /// Makes the current pass ignore <see cref="SystemVerilogCore.Data.VerilogItem.ReparseRequested"/>.
+    /// Returns a scope that restores the previous value.
+    /// </summary>
+    internal static IDisposable IgnoreReparseRequests()
+    {
+        bool previous = _ignoreReparseRequest.Value;
+        _ignoreReparseRequest.Value = true;
+        return new IgnoreReparseScope(previous);
+    }
+
+    private sealed class IgnoreReparseScope : IDisposable
+    {
+        private readonly bool _previous;
+        public IgnoreReparseScope(bool previous) => _previous = previous;
+        public void Dispose() => _ignoreReparseRequest.Value = _previous;
+    }
+
+    /// <summary>
+    /// Marks this file and every item below it as needing a re-parse.
+    /// </summary>
+    /// <remarks>
+    /// <b>Errs towards setting it.</b> A wrongly set flag costs one wasted parse;
+    /// a wrongly cleared one leaves a stale tree, which is the bug the flag
+    /// exists to prevent. So this walks the whole subtree rather than trying to
+    /// work out which items the edit actually affected - the edit changed the
+    /// file, and any item parsed from it may now be wrong.
+    /// </remarks>
+    internal void RequestReparseForItems()
+    {
+        RequestReparse();
+        foreach (SystemVerilogCore.Data.VerilogItem child in Items.GetSnapShot())
+        {
+            RequestReparseRecursive(child);
+        }
+    }
+
+    /// <summary>
+    /// Records that a whole-design walk reached this file's leaves, so a later
+    /// pass may skip it (see <see cref="IsInstanceTreeCurrent"/>).
+    /// </summary>
+    internal void MarkInstanceTreeCurrent() =>
+        _instanceTreeGeneration = ProjectOwner?.TextChangeGeneration ?? -1;
+
+    private static void RequestReparseRecursive(SystemVerilogCore.Data.VerilogItem item)
+    {
+        item.RequestReparse();
+        foreach (SystemVerilogCore.Data.VerilogItem child in item.Items.GetSnapShot())
+        {
+            RequestReparseRecursive(child);
         }
     }
 
@@ -2975,7 +3218,14 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // content, so the result is interchangeable.
         string key = SystemVerilogCore.Verilog.ParsedDocument.KeyGenerator(
             source, moduleName, overrides);
-        if (((SystemVerilogCore.Documents.IVerilogSourceFile)source)
+
+        // "Parse All Items" skips this cache too. It says "the text is
+        // unchanged, reuse the result", which is exactly the conclusion that row
+        // refuses to trust - the user asked for a re-parse because something
+        // looked stale, and a cache that answers "nothing changed" would leave
+        // them with the same stale tree and no way forward.
+        if (!IgnoreReparseRequest
+            && ((SystemVerilogCore.Documents.IVerilogSourceFile)source)
                 .GetInstancedParsedDocument(key) is SystemVerilogCore.Verilog.ParsedDocument cached
             && IsInstanceParseFresh(cached, source))
         {
@@ -3362,7 +3612,23 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // otherwise keep listing its previous instantiations under every parent.
         // The document version is the client's didChange version (see SetText),
         // so comparing it is what detects the edit.
-        if (IsInstanceParseCurrent(instance, source)) return;
+        //
+        // Both checks are skipped when the pass is "Parse All Items"
+        // (IgnoreReparseRequest). That row exists because the propagation can
+        // miss, so honouring ANY of its conclusions would defeat it - including
+        // the version stamp, which only says "the text is unchanged" and not
+        // "this node's result is right".
+        if (!IgnoreReparseRequest)
+        {
+            // <b>The flag can only ADD work, never remove it.</b> It is set by
+            // propagation, which reaches an item only through the file it was
+            // parsed from - so an instance of an EDITED module that lives in
+            // another file's tree is NOT marked by that edit. Skipping on the
+            // flag alone therefore served a stale result. The version stamp is
+            // the authority; the flag just lets a pass skip the comparison when
+            // it already knows nothing happened.
+            if (!instance.ReparseRequested && IsInstanceParseCurrent(instance, source)) return;
+        }
 
         SystemVerilogCore.Verilog.ParsedDocument? parsed = null;
         try
@@ -3386,6 +3652,10 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         instance.ParsedResult = parsed ?? source.ParsedDocument;
         instanceParseVersion.AddOrUpdate(
             instance, new InstanceParseStamp { Version = source.DocumentVersion });
+
+        // The node is parsed and describes the current text, so a re-parse pass
+        // can skip it (see VerilogItem.ReparseRequested).
+        instance.ClearReparseRequest();
     }
 
     /// <summary>
@@ -3751,6 +4021,12 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // collect parse messages (errors / warnings / notices) as LSP
         // diagnostics; PushDiagnostics publishes them to the client
         SetDiagnostics(CollectDiagnostics(parsedDoc));
+
+        // The file item now describes the current text, so a re-parse pass can
+        // skip it (see VerilogItem.ReparseRequested). An INDEX parse does NOT
+        // clear it: it knows the block names but skipped the bodies, so the item
+        // is still not fully parsed and a later pass has real work to do.
+        if (!_indexOnly) ClearReparseRequest();
 
         LogParseResult(parsedDoc, parseMode, stopwatch.Elapsed);
     }

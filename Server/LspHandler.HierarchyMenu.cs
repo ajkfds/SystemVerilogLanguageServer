@@ -61,6 +61,7 @@ public sealed partial class LspHandler
             DirPath = ResolveMenuDirPath(
                 ReadString(parameters, "kind"), ReadString(parameters, "fsPath")),
             SimulationSetupText = BuildSimulationSetupText,
+            ParseAllItemsText = ParseAllHierarchyItems,
         };
 
         SystemVerilogCore.Menus.NavigateNodeMenuBuilder.MenuResult result =
@@ -117,6 +118,7 @@ public sealed partial class LspHandler
             FsPath = fsPath,
             DirPath = ResolveMenuDirPath(kind, fsPath),
             SimulationSetupText = BuildSimulationSetupText,
+            ParseAllItemsText = ParseAllHierarchyItems,
         };
 
         SystemVerilogCore.Menus.NavigateNodeMenuBuilder.InvokeResult result =
@@ -433,6 +435,48 @@ public sealed partial class LspHandler
         }
 
         sb.Append('\n');
+    }
+
+    /// <summary>
+    /// Re-parses every item in the hierarchy, ignoring the per-item re-parse
+    /// request flags, and reports what it did.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why this row exists.</b> <c>VerilogItem.ReparseRequested</c> lets a pass
+    /// skip items an edit did not touch, which is what keeps a re-parse from
+    /// walking the whole design on every keystroke. Its propagation can miss -
+    /// an edit that changes what a file EXPORTS, a project parsed after the
+    /// request, a node created afterwards - and a missed request leaves a stale
+    /// tree with no way for the user to say "no, really, parse it". This is that
+    /// way.
+    /// </para>
+    /// <para>
+    /// It goes through the same walk the Simulation Setup uses, with
+    /// <c>parseAllItems: true</c>, so it visits exactly the nodes the tree shows
+    /// and cannot invent a second traversal.
+    /// </para>
+    /// </remarks>
+    private string? ParseAllHierarchyItems(
+        SystemVerilogCore.Menus.NavigateNodeMenuContext context)
+    {
+        InMemoryFile? file = context.File as InMemoryFile;
+        try
+        {
+            int parsed = _core.WalkAllHierarchiesToLeaves(
+                new System.Collections.Generic.List<InMemoryProject>(_core.Projects),
+                file,
+                System.Threading.CancellationToken.None,
+                parseAllItems: true);
+
+            return "Parsed " + parsed + " instance(s) to the leaves, ignoring re-parse requests."
+                + System.Environment.NewLine
+                + "Every item in the hierarchy now describes the current text.";
+        }
+        catch (Exception ex)
+        {
+            return "Parse All Items failed: " + ex.Message;
+        }
     }
 
     /// <summary>

@@ -725,16 +725,80 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// each level as it becomes known.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// Depth first, and each instance is parsed BEFORE its children are asked
     /// for: an instance's children come from its own parameter-overridden parse,
     /// so a node that has not been parsed has nothing to list.
+    /// </para>
+    /// <para>
+    /// <b>A cycle on the path stops the descent.</b> SystemVerilog allows a
+    /// module to instantiate itself, directly
+    /// (<c>module a; a u_a(); endmodule</c>) or through a chain
+    /// (<c>m0 -&gt; m1 -&gt; m0</c>), and a recursive module is a real technique for
+    /// building structures of a parameterised depth. The INSTANCE TREE of such a
+    /// design is infinite, so a depth-first walk of it never returns: that is a
+    /// <c>Stack overflow</c> once the stack fills, or an endless
+    /// <c>WalkBelow</c> in a stack trace. The parse itself is cheap (one result
+    /// per key), so this is a TRAVERSAL problem, not a parse problem.
+    /// </para>
+    /// <para>
+    /// <paramref name="ancestors"/> is therefore the chain of identities on the
+    /// CURRENT path, not every node ever visited: the same module instantiated
+    /// twice as siblings is legitimate and must be walked twice, while the same
+    /// module appearing again under ITSELF can only be a cycle. The identity is
+    /// <see cref="IVerilogTreeNode.InstanceKey"/> - file path + module name +
+    /// parameter overrides - so a recursive module whose overrides shrink each
+    /// level (the usual way a recursion is bounded) is a DIFFERENT identity and
+    /// is still walked. Only an exact repeat, i.e. a genuinely unbounded
+    /// instantiation, is cut.
+    /// </para>
     /// </remarks>
     private void WalkBelow(
         InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token,
-        bool yieldToForeground = true)
+        bool yieldToForeground = true,
+        HashSet<string>? ancestors = null)
     {
         token.ThrowIfCancellationRequested();
 
+        // The path-based cycle guard (see the remarks). Added before the parse so
+        // a node that recurses into itself does not even parse twice, and removed
+        // in the finally so siblings are unaffected.
+        ancestors ??= new HashSet<string>(StringComparer.Ordinal);
+        string identity = WalkNodeIdentity(node);
+        if (!ancestors.Add(identity)) return;
+        try
+        {
+            WalkBelowCore(file, node, token, yieldToForeground, ancestors);
+        }
+        finally
+        {
+            ancestors.Remove(identity);
+        }
+    }
+
+    /// <summary>
+    /// The identity a walk uses to recognise "this node again" on the current
+    /// path: the instance's parse key (file path + module + overrides), which is
+    /// exactly what makes two instance nodes interchangeable.
+    /// </summary>
+    /// <remarks>
+    /// Falls back to path + name for a node that is not an instance (it carries
+    /// no <see cref="IVerilogTreeNode.InstanceKey"/>), which is enough to spot a
+    /// node reached through itself.
+    /// </remarks>
+    private static string WalkNodeIdentity(IVerilogTreeNode node)
+    {
+        if (node.InstanceKey is { Length: > 0 } key) return key;
+        return node.RelativePath + "|" + node.Name;
+    }
+
+    /// <summary>
+    /// The body of <see cref="WalkBelow"/>, already inside the cycle guard.
+    /// </summary>
+    private void WalkBelowCore(
+        InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token,
+        bool yieldToForeground, HashSet<string> ancestors)
+    {
         // Before the expensive part (the instance parse inside the builder).
         // A client request that is waiting for the tree semaphore gets it first,
         // so the click's own level is never queued behind this subtree.
@@ -767,7 +831,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             {
                 continue;
             }
-            WalkBelow(file, child, token, yieldToForeground);
+            WalkBelow(file, child, token, yieldToForeground, ancestors);
         }
     }
 

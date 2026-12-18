@@ -75,6 +75,9 @@ public sealed partial class LspHandler
             ? kindProp.GetString() ?? string.Empty
             : string.Empty;
 
+        // The built-in forms come first, so a host can never shadow one (the same
+        // rule IMenuContribution follows for menu rows). Only a name none of them
+        // claims reaches the host's factory.
         object? result = kind switch
         {
             "autoConnect" => OpenAutoConnect(parameters),
@@ -82,12 +85,7 @@ public sealed partial class LspHandler
             "snippetForm" => OpenSnippetForm(parameters),
             SystemVerilogCore.Menus.NodePropertyFormBuilder.FormKind =>
                 OpenNodeProperty(parameters),
-            _ => new UiOpenResultDto
-            {
-                Message = string.IsNullOrEmpty(kind)
-                    ? "no form kind given"
-                    : "unknown form kind: " + kind,
-            },
+            _ => OpenContributedForm(kind, parameters),
         };
 
         // The palette a coloured run needs, attached ONCE here rather than in
@@ -99,6 +97,170 @@ public sealed partial class LspHandler
             dto.Tones = BuildToneTable();
         }
         return result;
+    }
+
+    /// <summary>
+    /// Opens a form the HOST defines, through
+    /// <see cref="LspServerOptions.FormFactory"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Same session, same event path, same close handling.</b> The controller
+    /// the host returns is registered exactly like the server's own, so
+    /// <c>rtl/ui/event</c> and <c>rtl/ui/close</c> need no knowledge of it. That
+    /// is why the factory returns an <see cref="SystemVerilogCore.Ui.IUiController"/>
+    /// and not a tree: the host owns the interaction model, the server owns the
+    /// plumbing.
+    /// </para>
+    /// <para>
+    /// <b>No document is required.</b> A settings form opens on a folder or a
+    /// project root, where there is nothing to parse - see
+    /// <see cref="UiFormRequest"/> for what is passed instead.
+    /// </para>
+    /// </remarks>
+    private object? OpenContributedForm(string kind, JsonElement parameters)
+    {
+        Func<UiFormRequest, SystemVerilogCore.Ui.IUiController?>? factory = Options.FormFactory;
+        if (factory == null)
+        {
+            return new UiOpenResultDto
+            {
+                Message = string.IsNullOrEmpty(kind)
+                    ? "no form kind given"
+                    : "unknown form kind: " + kind,
+            };
+        }
+
+        UiFormRequest request = BuildFormRequest(kind, parameters);
+
+        SystemVerilogCore.Ui.IUiController? controller;
+        try
+        {
+            controller = factory(request);
+        }
+        catch (Exception ex)
+        {
+            // A host's factory must not be able to take the server down: the
+            // client shows the reason and the session stays usable.
+            Options.WriteLog($"rtl/ui/open: form '{kind}' failed: {ex.Message}");
+            return new UiOpenResultDto { Message = "the form could not be built: " + ex.Message };
+        }
+
+        if (controller == null)
+        {
+            // Not the host's form either: report it rather than opening an empty
+            // panel the user cannot act on.
+            return new UiOpenResultDto
+            {
+                Message = string.IsNullOrEmpty(kind)
+                    ? "no form kind given"
+                    : "unknown form kind: " + kind,
+            };
+        }
+
+        string panelId = kind + ":" + Guid.NewGuid().ToString("N");
+        // No file: a contributed form is not tied to a document, so host actions
+        // that need document offsets are its own business (it reports them as
+        // line/character, or asks for nothing).
+        _uiSessions[panelId] = new UiSession(panelId, controller);
+
+        return new UiOpenResultDto
+        {
+            PanelId = panelId,
+            Title = StringOrNull(parameters, "title") ?? kind,
+            Tree = controller.Build(),
+        };
+    }
+
+    /// <summary>
+    /// Turns the request parameters into the public <see cref="UiFormRequest"/> a
+    /// host factory receives.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the server builds it.</b> Resolving a node's file, its directory and
+    /// its project root is the server's job (it owns the projects and the path
+    /// rules). A host that re-derived them would be a second implementation of
+    /// <c>ResolveMenuDirPath</c> and of the workspace-root lookup, and the two
+    /// would disagree the first time a multi-root workspace was opened.
+    /// </para>
+    /// <para>
+    /// Nothing here is required: a form opened from a command palette entry has
+    /// no node, and every location comes back null. The host decides what it can
+    /// do with that.
+    /// </para>
+    /// </remarks>
+    private UiFormRequest BuildFormRequest(string kind, JsonElement parameters)
+    {
+        string? nodeKind = StringOrNull(parameters, "nodeKind");
+        string? fsPath = StringOrNull(parameters, "fsPath");
+        string? relativePath = StringOrNull(parameters, "relativePath");
+
+        // The file the node opens (the instantiated module's own source for an
+        // instance), resolved through the same helper the node menu uses, so a
+        // form and a menu row can never describe a different file.
+        SystemVerilogCore.Documents.IVerilogSourceFile? file = null;
+        string? uri = StringOrNull(parameters, "uri");
+        if (!string.IsNullOrEmpty(uri))
+        {
+            string normalized = NormalizeUri(uri);
+            InMemoryProject project = GetOrCreateProjectForUri(normalized);
+            file = TryLoadFileFromDisk(project, normalized);
+        }
+
+        // A folder node acts on ITSELF; a file / instance acts on its directory.
+        // That is the same rule the node menu's Add rows use, so a form's "where"
+        // matches what the user right-clicked.
+        string? directoryPath = ResolveMenuDirPath(nodeKind, fsPath);
+
+        // The workspace folder the target belongs to: the place a project-wide
+        // setting lives. Derived from the resolved path, so a form does not have
+        // to guess which root it is in - and the LONGEST matching root wins, which
+        // is what makes a nested folder attribute to the more specific project.
+        string? projectRoot = null;
+        string? anchor = directoryPath ?? fsPath;
+        if (!string.IsNullOrEmpty(anchor))
+        {
+            projectRoot = _core.FindProjectForPath(anchor)?.RootPath;
+        }
+
+        return new UiFormRequest
+        {
+            FormName = kind,
+            NodeKind = nodeKind,
+            NodeLabel = StringOrNull(parameters, "label"),
+            File = file,
+            DirectoryPath = directoryPath,
+            ProjectRoot = projectRoot,
+            RelativePath = relativePath,
+            FsPath = fsPath,
+            InstancePath = StringOrNull(parameters, "instancePath"),
+            Arguments = ReadArguments(parameters),
+        };
+    }
+
+    /// <summary>
+    /// Reads the free-form <c>arguments</c> object a client may send with a form
+    /// request.
+    /// </summary>
+    /// <remarks>
+    /// Only string values are carried: a form argument is a name or a path, and
+    /// anything else would have to be serialised anyway. A non-string value is
+    /// skipped rather than stringified, so a client bug does not silently become
+    /// the literal text <c>"True"</c> in a form field.
+    /// </remarks>
+    private static Dictionary<string, string> ReadArguments(JsonElement parameters)
+    {
+        Dictionary<string, string> arguments = new(StringComparer.Ordinal);
+        if (!parameters.TryGetProperty("arguments", out JsonElement element)) return arguments;
+        if (element.ValueKind != JsonValueKind.Object) return arguments;
+
+        foreach (JsonProperty property in element.EnumerateObject())
+        {
+            if (property.Value.ValueKind != JsonValueKind.String) continue;
+            arguments[property.Name] = property.Value.GetString() ?? string.Empty;
+        }
+        return arguments;
     }
 
     private object? OpenAutoConnect(JsonElement parameters)

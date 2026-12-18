@@ -87,6 +87,35 @@ public sealed class LspServerOptions
     public IMenuContribution? MenuContribution { get; set; }
 
     /// <summary>
+    /// Builds a form the server does not define, or null when the form name is
+    /// not the host's.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why this exists.</b> <c>rtl/ui/open</c> used to be a fixed switch:
+    /// <c>autoConnect</c>, <c>messages</c>, <c>snippetForm</c>,
+    /// <c>nodeProperty</c>. Those are the forms the PARSER can describe. A host
+    /// that wants to show a form of its own (a settings dialog, a wizard, a
+    /// command builder) had no way in - it would have had to patch the server.
+    /// </para>
+    /// <para>
+    /// <b>Fallback is the rule, exactly like <see cref="IMenuContribution"/>.</b>
+    /// The hook is asked only after the built-in switch, and it returns null for
+    /// a name it does not own. So a host can only ever ADD a form; it can never
+    /// shadow <c>autoConnect</c> or any other built-in one.
+    /// </para>
+    /// <para>
+    /// <b>The controller is the host's own <c>IUiController</c>.</b> The server
+    /// does not wrap it: it registers it in the open-form session and routes
+    /// <c>rtl/ui/event</c> to it exactly as it routes its own controllers, so a
+    /// host form gets the same session lifetime, event delivery and close
+    /// handling for free. That is the whole point of returning the interface
+    /// rather than a tree.
+    /// </para>
+    /// </remarks>
+    public Func<UiFormRequest, SystemVerilogCore.Ui.IUiController?>? FormFactory { get; set; }
+
+    /// <summary>
     /// Writes one log line to <see cref="Log"/>, or to stderr when no sink was
     /// configured.
     /// </summary>
@@ -227,4 +256,92 @@ public sealed class ToolMenuContributionResult
 
     /// <summary>Why the tool could not run.</summary>
     public string? Message { get; init; }
+}
+
+/// <summary>
+/// The target a host-contributed form was asked to open on.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>Everything here is a public type, on purpose.</b> The hook exists so a
+/// host can build a form without referencing the server's internals, so it
+/// cannot hand over <c>InMemoryFile</c> or <c>JsonElement</c>: those are the
+/// server's own types, and a host that names them is coupled to this
+/// implementation rather than to a contract.
+/// </para>
+/// <para>
+/// <b>A form is not always about a source file.</b> The built-in forms all are -
+/// they describe a row of code - but a settings form has to open on a FOLDER (a
+/// project root, or the directory a hierarchy node lives in) where there is no
+/// document to parse and no caret. <see cref="File"/> is therefore nullable and
+/// <see cref="DirectoryPath"/> / <see cref="ProjectRoot"/> carry the location.
+/// </para>
+/// <para>
+/// <b>The three locations answer different questions</b> and a form may need any
+/// of them: <see cref="DirectoryPath"/> is "the directory this row acts on" (a
+/// folder node IS its own directory, a file node uses its parent), while
+/// <see cref="ProjectRoot"/> is the workspace folder the file belongs to - the
+/// place a project-wide setting would live.
+/// </para>
+/// </remarks>
+public sealed class UiFormRequest
+{
+    /// <summary>The form name the client asked for.</summary>
+    public string FormName { get; init; } = "";
+
+    /// <summary>
+    /// The hierarchy node kind the form was opened on (<c>"file"</c>,
+    /// <c>"instance"</c>, <c>"folder"</c>, <c>"project"</c>), or null when the
+    /// form was opened without a node (a command).
+    /// </summary>
+    /// <remarks>
+    /// Kept as the wire's own spelling rather than an enum: the host registered
+    /// the menu rows that send it, so it already knows these names, and an enum
+    /// here would be a second copy of the catalog's vocabulary.
+    /// </remarks>
+    public string? NodeKind { get; init; }
+
+    /// <summary>The node's display label, or null.</summary>
+    public string? NodeLabel { get; init; }
+
+    /// <summary>
+    /// The source file the form is about, or null for a folder / project target
+    /// or a form opened without a node.
+    /// </summary>
+    /// <remarks>
+    /// A host reads the parse result and the buffer through this contract, which
+    /// is the same one the server uses - so a contributed form sees exactly what
+    /// a built-in form would, with no host-side copy of the tree.
+    /// </remarks>
+    public SystemVerilogCore.Documents.IVerilogSourceFile? File { get; init; }
+
+    /// <summary>
+    /// The directory the node acts on: a folder node's own path, or the parent
+    /// directory of a file / instance. Null when there is no node.
+    /// </summary>
+    public string? DirectoryPath { get; init; }
+
+    /// <summary>The workspace folder the target belongs to, or null.</summary>
+    public string? ProjectRoot { get; init; }
+
+    /// <summary>Workspace-relative path of the node's file, or null.</summary>
+    public string? RelativePath { get; init; }
+
+    /// <summary>Absolute path of the node's file, or null.</summary>
+    public string? FsPath { get; init; }
+
+    /// <summary>Readable instance path (<c>u_mid.u_leaf</c>), or null.</summary>
+    public string? InstancePath { get; init; }
+
+    /// <summary>
+    /// Free-form arguments the client sent with the request, so one form name can
+    /// serve several entry points without a name per entry point.
+    /// </summary>
+    /// <remarks>
+    /// A settings form wants to know WHICH setting was clicked; a wizard wants to
+    /// know which step. Both are data the host defined, so the server passes them
+    /// through untouched rather than growing a property per case.
+    /// </remarks>
+    public IReadOnlyDictionary<string, string> Arguments { get; init; } =
+        new Dictionary<string, string>();
 }

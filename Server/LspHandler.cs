@@ -2069,7 +2069,11 @@ public sealed partial class LspHandler
                     string fileUri = NormalizeUri(token.Uri ?? string.Empty);
                     InMemoryFile? file = TryLoadFileFromDisk(project, fileUri);
                     if (file == null) return new HierarchyResult { Nodes = new List<HierarchyNode>() };
-                    return new HierarchyResult { Nodes = BuildFileNodes(file, Array.Empty<string>()) };
+                    List<HierarchyNode> nodes = BuildFileNodes(file, Array.Empty<string>());
+                    // The answer is on its way; parse and push the real level
+                    // (see BuildFileNodes - the listing never parses).
+                    ScheduleLevelParse(file, Array.Empty<string>());
+                    return new HierarchyResult { Nodes = nodes };
                 }
 
                 case ExpandToken.TokenKind.Instance:
@@ -2077,10 +2081,10 @@ public sealed partial class LspHandler
                     string fileUri = NormalizeUri(token.Uri ?? string.Empty);
                     InMemoryFile? file = TryLoadFileFromDisk(project, fileUri);
                     if (file == null) return new HierarchyResult { Nodes = new List<HierarchyNode>() };
-                    return new HierarchyResult
-                    {
-                        Nodes = BuildFileNodes(file, token.InstancePath ?? Array.Empty<string>()),
-                    };
+                    IReadOnlyList<string> path = token.InstancePath ?? Array.Empty<string>();
+                    List<HierarchyNode> nodes = BuildFileNodes(file, path);
+                    ScheduleLevelParse(file, path);
+                    return new HierarchyResult { Nodes = nodes };
                 }
 
                 default:
@@ -2110,8 +2114,7 @@ public sealed partial class LspHandler
     {
         // The whole workspace is the union of every project's roots: each
         // workspace folder is its own project now, so the top level has to be
-        // assembled across them (a single root per project would otherwise
-        // always look like "one root" and list its children directly).
+        // assembled across them.
         List<string> roots = new();
         foreach (InMemoryProject p in _core.Projects)
         {
@@ -2120,13 +2123,31 @@ public sealed partial class LspHandler
                 if (!roots.Contains(root)) roots.Add(root);
             }
         }
-        if (roots.Count == 0) return new List<HierarchyNode>();
-        if (roots.Count == 1)
-        {
-            InMemoryProject owner = _core.FindProjectForPath(roots[0]) ?? project;
-            return BuildDirectoryNodes(owner, roots[0], string.Empty);
-        }
+        return BuildRootNodes(roots, project);
+    }
 
+    /// <summary>
+    /// The top level of the tree: one project node per workspace root.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Always one node per root, even when there is only one root.</b> A
+    /// single-folder window used to list that folder's children directly, so the
+    /// tree began with the project's files and the project itself was invisible -
+    /// which is not what the tree means: its top level is the set of PROJECTS,
+    /// and the multi-folder case already showed them. A user with one folder open
+    /// had no way to see which project the tree below belonged to, and the
+    /// right-click rows that act on a project (Add, Property) were unreachable.
+    /// </para>
+    /// <para>
+    /// The node is a <see cref="HierarchyNodeKind.Folder"/> with the "project"
+    /// icon: it IS a directory, so every folder-shaped behaviour (expanding it,
+    /// adding a file inside it) is already correct, and the icon is what tells
+    /// the two apart - exactly like the editor's ProjectNode vs FolderNode.
+    /// </para>
+    /// </remarks>
+    private List<HierarchyNode> BuildRootNodes(List<string> roots, InMemoryProject fallback)
+    {
         List<HierarchyNode> nodes = new();
         foreach (string root in roots)
         {
@@ -2134,7 +2155,7 @@ public sealed partial class LspHandler
             // The node names its project, so expanding it reads that project's
             // own file table and name spaces (each workspace folder is its own
             // project).
-            InMemoryProject owner = _core.FindProjectForPath(trimmed) ?? project;
+            InMemoryProject owner = _core.FindProjectForPath(trimmed) ?? fallback;
             nodes.Add(new HierarchyNode
             {
                 Label = Path.GetFileName(trimmed),
@@ -2165,44 +2186,13 @@ public sealed partial class LspHandler
     /// </summary>
     private List<HierarchyNode> BuildFolderNodes(InMemoryProject project, string folderPath)
     {
-        // Top level: mirror the project layout the way RtlEditor2's NavigateView
-        // does. With a single workspace root its children are listed directly;
-        // with several roots each root becomes a folder node.
+        // Top level: one project node per workspace root, never the root's
+        // children directly (see BuildRootNodes - a single-folder window must
+        // show its project node too).
         if (string.IsNullOrEmpty(folderPath))
         {
             if (project.WorkspaceRoots.Count == 0) return new List<HierarchyNode>();
-            if (project.WorkspaceRoots.Count == 1)
-            {
-                return BuildDirectoryNodes(project, project.WorkspaceRoots[0], string.Empty);
-            }
-
-            List<HierarchyNode> roots = new();
-            foreach (string root in project.WorkspaceRoots)
-            {
-                string trimmed = InMemorySystemVerilogCore.TrimRootPath(root);
-                // Each root node names its project so expanding it stays inside
-                // that project's name spaces.
-                InMemoryProject owner = _core.FindProjectForPath(trimmed) ?? project;
-                roots.Add(new HierarchyNode
-                {
-                    Label = Path.GetFileName(trimmed),
-                    Kind = HierarchyNodeKind.Folder,
-                    FolderPath = root,
-                    HasChildren = true,
-                    // A workspace root is the equivalent of the editor's
-                    // ProjectNode ("home" icon), while ordinary directories use
-                    // the FolderNode icon. Both ship in the extension's icons/.
-                    Icon = "project",
-                    ContextValue = "rtlFolder",
-                    Collapsible = "collapsed",
-                    Tooltip = root,
-                    FsPath = root,
-                    DirPath = root,
-                    ExpandToken = ExpandToken.ForFolder(root, owner.Id),
-                });
-            }
-            roots.Sort((a, b) => string.Compare(a.Label, b.Label, StringComparison.OrdinalIgnoreCase));
-            return roots;
+            return BuildRootNodes(new List<string>(project.WorkspaceRoots), project);
         }
 
         string? directory = ResolveFolderDirectory(project, folderPath);
@@ -2454,17 +2444,66 @@ public sealed partial class LspHandler
     }
 
     /// <summary>
-    /// Children of the node identified by <paramref name="nodePath"/> in the
-    /// given file. Works purely on the lazily built symbol list so the tree does
-    /// not have to be materialised ahead of time.
+    /// Parses the level a <c>rtl/hierarchy</c> request just listed from the
+    /// previous parse, and pushes the result.
     /// </summary>
-    private static List<HierarchyNode> BuildFileNodes(InMemoryFile file, IReadOnlyList<string> instancePath)
+    /// <remarks>
+    /// <para>
+    /// <b>This is the second half of the expand.</b> The listing
+    /// (<see cref="BuildFileNodes"/>) deliberately never parses, so the request
+    /// answers in milliseconds; this runs afterwards, parses what that level
+    /// needs, rebuilds it, and lets the usual
+    /// <c>rtl/hierarchyInvalidated</c> push make the client re-ask.
+    /// </para>
+    /// <para>
+    /// It runs through the same walk phase 1 uses
+    /// (<see cref="InMemorySystemVerilogCore.MaterializeHierarchyLevel"/>), so the
+    /// level it produces is exactly the one the listing would have produced - it
+    /// cannot invent nodes.
+    /// </para>
+    /// <para>
+    /// Cancellation is shared with the walk (<see cref="InMemorySystemVerilogCore.StartHierarchyWalk"/>
+    /// uses the same key), so clicking around a tree does not pile these up.
+    /// </para>
+    /// </remarks>
+    private void ScheduleLevelParse(InMemoryFile file, IReadOnlyList<string> instancePath)
+    {
+        InMemorySystemVerilogCore.HierarchyWalkRoot root = new()
+        {
+            Uri = file.Id,
+            InstancePath = instancePath,
+        };
+        _core.ReparseLevelInBackground(file, root, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Children of the node addressed by <paramref name="instancePath"/> inside
+    /// <paramref name="file"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>The parse is NOT started here.</b> Listing an instance's children
+    /// requires its own parameter-overridden parse, which on a large module takes
+    /// long enough that the user sees the expand do nothing. So this lists what
+    /// the item already has - nothing, on a first expand - answers immediately,
+    /// and schedules the parse (<see cref="ScheduleLevelParse"/>); the parse then
+    /// pushes <c>rtl/hierarchyInvalidated</c> and the client re-asks for the real
+    /// children.
+    /// </para>
+    /// <para>
+    /// The shape of the answer does not change: the client gets a node list
+    /// either way. What changes is that it gets it in milliseconds instead of
+    /// after the whole module parsed.
+    /// </para>
+    /// </remarks>
+    private List<HierarchyNode> BuildFileNodes(InMemoryFile file, IReadOnlyList<string> instancePath)
     {
         // The editor's NavigatePanel update code resolves the children of the
         // node being expanded (an empty path means "the first level of this
         // file"), so the tree is built lazily exactly like the editor's.
         List<HierarchyNode> result = new();
-        foreach (HierarchyNodeDescriptor child in file.GetHierarchyChildren(instancePath))
+        foreach (HierarchyNodeDescriptor child
+                 in file.GetHierarchyChildrenFromCurrentParse(instancePath))
         {
             result.Add(new HierarchyNode
             {

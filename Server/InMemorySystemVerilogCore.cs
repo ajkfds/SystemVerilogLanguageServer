@@ -570,6 +570,88 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     }
 
     /// <summary>
+    /// Parses the level <paramref name="root"/> addresses and pushes the result,
+    /// for the expand path that already answered from the previous parse.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the expand is two steps.</b> Listing a level can require parsing
+    /// the instantiated module (its children come from its own
+    /// parameter-overridden parse), which on a large module takes long enough
+    /// that the user sees nothing happen. So the request lists what the item
+    /// already has and answers at once, and this runs afterwards: it parses, the
+    /// updater rebuilds the level, and
+    /// <see cref="SystemVerilogCore.Data.VerilogItem.PresentationChanged"/>
+    /// pushes <c>rtl/hierarchyInvalidated</c> so the client re-asks and sees the
+    /// real children.
+    /// </para>
+    /// <para>
+    /// It goes through <see cref="MaterializeHierarchyLevel"/>, i.e. the same
+    /// builder the listing uses, so it cannot invent a level the tree would not
+    /// show. Failures are logged and swallowed: the request already answered, and
+    /// a background failure must not surface as an error the user cannot act on.
+    /// </para>
+    /// <para>
+    /// It is registered under the same cancellation key as the walk, so a newer
+    /// click supersedes it instead of letting the two race on one level.
+    /// </para>
+    /// </remarks>
+    internal void ReparseLevelInBackground(
+        InMemoryFile file, HierarchyWalkRoot root, System.Threading.CancellationToken token)
+    {
+        Task task = Task.Run(() =>
+        {
+            _walkToken.Value = token;
+            try
+            {
+                MaterializeHierarchyLevel(file, root, token);
+            }
+            catch (OperationCanceledException)
+            {
+                // superseded by a newer click / an edit: the newer pass wins
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(
+                    $"rtl/hierarchy: level parse failed for {root.Uri}: {ex.Message}");
+            }
+        }, token);
+
+        lock (_levelParseLock) _pendingLevelParses.Add(task);
+    }
+
+    /// <summary>The level parses started by <see cref="ReparseLevelInBackground"/>.</summary>
+    private readonly List<Task> _pendingLevelParses = new();
+    private readonly object _levelParseLock = new();
+
+    /// <summary>
+    /// Waits until every level parse started so far has finished (for the tests).
+    /// </summary>
+    /// <remarks>
+    /// <b>Why this is needed.</b> The expand answers from the previous parse and
+    /// parses afterwards, so a test that expands and asserts immediately would be
+    /// asserting on the FIRST half. The real client does not have this problem -
+    /// it re-asks when <c>rtl/hierarchyInvalidated</c> arrives - but a test has no
+    /// notification sender, so it waits here instead. A level parse that is still
+    /// running when this is called is awaited, and one started while waiting is
+    /// picked up on the next loop, so a chain of them is covered too.
+    /// </remarks>
+    internal void WaitForPendingLevelParses()
+    {
+        while (true)
+        {
+            Task[] pending;
+            lock (_levelParseLock)
+            {
+                _pendingLevelParses.RemoveAll(t => t.IsCompleted);
+                if (_pendingLevelParses.Count == 0) return;
+                pending = _pendingLevelParses.ToArray();
+            }
+            Task.WaitAll(pending, TimeSpan.FromSeconds(30));
+        }
+    }
+
+    /// <summary>
     /// Stops the running hierarchy walk, if any.
     /// </summary>
     /// <remarks>
@@ -3056,15 +3138,48 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// UI-free (it only touches <c>Data.Item.Items</c>), which the LSP host
     /// relies on.
     /// </para>
+    /// <para>
+    /// <b><see cref="GetHierarchyChildrenFromCurrentParse"/> is the variant the
+    /// EXPAND path uses</b>: it lists from the parse result the file already has
+    /// and starts no parse, so the request answers immediately.
+    /// </para>
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the expand uses this and not <see cref="GetHierarchyChildren"/>.</b>
+    /// That one promotes an index-only file to a full parse first, which on a
+    /// large file is the long wait the user reported ("expanding does nothing for
+    /// a long time"). This answers from what is there - an index parse still
+    /// knows the building block NAMES, which is what a file's first level is
+    /// built from - and the caller parses afterwards and pushes the result.
+    /// </para>
+    /// <para>
+    /// An INSTANCE level comes back empty until the instantiated module's own
+    /// parameter-overridden parse has landed. That is the point: an empty level
+    /// now and the real one pushed a moment later, instead of nothing at all for
+    /// the whole duration.
+    /// </para>
+    /// </remarks>
+    internal List<HierarchyNodeDescriptor> GetHierarchyChildrenFromCurrentParse(
+        IReadOnlyList<string> instancePath)
+        => GetHierarchyChildrenCore(instancePath, parseIfNeeded: false);
+
     internal List<HierarchyNodeDescriptor> GetHierarchyChildren(IReadOnlyList<string> instancePath)
+        => GetHierarchyChildrenCore(instancePath, parseIfNeeded: true);
+
+    private List<HierarchyNodeDescriptor> GetHierarchyChildrenCore(
+        IReadOnlyList<string> instancePath, bool parseIfNeeded)
     {
         // Expanding asks for the children of a node in THIS file, so this file's
         // bodies have to be parsed - an index-only result registered the
         // building blocks and skipped them, and would list an empty level. It is
         // one file per expand (not the whole workspace), and the levels BELOW it
         // are what the background walk fills in.
-        EnsureBuiltForResolve();
+        //
+        // When the caller needs an immediate answer it skips the promotion AND
+        // the instance parses (see GetHierarchyChildrenFromCurrentParse) and does
+        // both afterwards.
+        if (parseIfNeeded) EnsureBuiltForResolve();
         List<HierarchyNodeDescriptor> result = new();
         if (_parsedDocument?.Root == null) return result;
 
@@ -3080,7 +3195,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         List<string> parentSegments = new();
         foreach (string segment in instancePath)
         {
-            IReadOnlyList<IVerilogTreeNode> children = GetTreeNodeChildren(current);
+            IReadOnlyList<IVerilogTreeNode> children = GetTreeNodeChildren(current, parseIfNeeded);
             IVerilogTreeNode? next = null;
             foreach (IVerilogTreeNode candidate in children)
             {
@@ -3104,7 +3219,7 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // "aaabb". Both the expand token and the click's instance path are
         // therefore based on THIS file, and the client simply echoes the chain
         // back (see CreateDescriptor -> ExpandUri / ParentUri).
-        foreach (IVerilogTreeNode child in GetTreeNodeChildren(current))
+        foreach (IVerilogTreeNode child in GetTreeNodeChildren(current, parseIfNeeded))
         {
             HierarchyNodeDescriptor descriptor = CreateTreeNodeDescriptor(child);
             descriptor.InstancePathSegments.AddRange(parentSegments);
@@ -3139,7 +3254,31 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     internal IReadOnlyList<IVerilogTreeNode> GetTreeNodeChildrenPublic(IVerilogTreeNode node)
         => GetTreeNodeChildren(node);
 
-    private IReadOnlyList<IVerilogTreeNode> GetTreeNodeChildren(IVerilogTreeNode node)
+    /// <summary>
+    /// Lists <paramref name="node"/>'s children WITHOUT starting a parse.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why this exists.</b> An instance's children come from its own
+    /// parameter-overridden parse, which can take a long time on a large module.
+    /// The expand request used to wait for it, so the node sat there unchanged
+    /// until the parse finished - the reported "expanding does nothing for a
+    /// long time". This lists whatever the item ALREADY has (nothing, on a first
+    /// expand) so the request answers immediately, and
+    /// <see cref="ReparseLevelInBackground"/> parses and pushes the real level
+    /// afterwards.
+    /// </para>
+    /// <para>
+    /// The client cannot tell the difference in shape: it gets a node list
+    /// either way, and the later <c>rtl/hierarchyInvalidated</c> push makes it
+    /// re-ask.
+    /// </para>
+    /// </remarks>
+    internal IReadOnlyList<IVerilogTreeNode> GetTreeNodeChildrenFromCurrentParse(IVerilogTreeNode node)
+        => GetTreeNodeChildren(node, parseIfNeeded: false);
+
+    private IReadOnlyList<IVerilogTreeNode> GetTreeNodeChildren(
+        IVerilogTreeNode node, bool parseIfNeeded = true)
     {
         // The node IS an item of the project's tree (SystemVerilogCore.Data),
         // so its children are that item's Items - there is no second tree to
@@ -3169,7 +3308,8 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
                 return SystemVerilogCore.Data.VerilogTreeUpdater.Update(
                     item,
                     new SystemVerilogCore.Data.VerilogItemFactory(project, ParseInstanceItem),
-                    buildingBlockName);
+                    buildingBlockName,
+                    parseIfNeeded);
             }
         }
         catch (OperationCanceledException)

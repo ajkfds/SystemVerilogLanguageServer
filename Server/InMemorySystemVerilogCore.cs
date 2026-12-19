@@ -4846,14 +4846,17 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         BuildSymbolsFromParsedDocument(parsed, CodeDocumentText);
         SetDiagnostics(CollectDiagnostics(parsed));
 
-        // Grey out every OTHER building block of this file.
+        // NOTE: the OTHER blocks of this file are already greyed out by the
+        // PARSER, not here.
         //
-        // The document is being shown AS one instance, so the blocks it does not
-        // stand for are not the code under the caret: the editor paints them
-        // with ColorType.Inactivated. Without this a multi-block file looked
-        // exactly the same after an instance click as before, so the user could
-        // not tell which block the click had parsed as.
-        InactivateOtherBlocks(parsed, moduleName);
+        // `ParseInstanceAsync` parses one block; every other `module ... endmodule`
+        // is walked by `Root.skipBlock`, which paints it
+        // `ColorType.Inactivated`. An `InactivateOtherBlocks` pass lived here and
+        // was a no-op: after an instance parse `Root.BuildingBlocks` holds only the
+        // SELECTED block, so there was nothing to iterate. Verified by dumping the
+        // buffer: the inactive spans are the parser's, and they cover the whole
+        // block including the `module` / `endmodule` keywords (that keyword
+        // coverage was the actual bug - see `skipBlock`).
 
         // The instance's own result is not the only entry that must exist: the
         // EDITOR reads the opened document through
@@ -4869,58 +4872,6 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // ParseInstanceItem (which registers its key the same way), so walking
         // the tree is no longer needed here.
         return true;
-    }
-
-    /// <summary>
-    /// Paints every building block of <paramref name="parsed"/> EXCEPT
-    /// <paramref name="selectedModule"/> with <c>ColorType.Inactivated</c>.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// <b>What this expresses.</b> The buffer is being shown AS one instance, so
-    /// the other modules in the same file are not the code the user is looking
-    /// at. The editor greys them out; a multi-block file otherwise looked
-    /// identical before and after an instance click, so there was no way to see
-    /// which block had been parsed as.
-    /// </para>
-    /// <para>
-    /// <b>Why the buffer and not the token stream.</b> Writing into the
-    /// document's colour table means every consumer sees it - semantic tokens,
-    /// the fold regions, a future host - with no second code path. The spans are
-    /// appended AFTER the parse, so they win: <c>NormalizeTokens</c> keeps the
-    /// later span of an overlapping pair.
-    /// </para>
-    /// <para>
-    /// A block's range is its name token through its last token
-    /// (<c>LastIndexReference</c>, which the parser sets on the block's own
-    /// namespace). The range is clamped to the buffer, because a truncated
-    /// parse can leave an end index past the end.
-    /// </para>
-    /// </remarks>
-    private void InactivateOtherBlocks(
-        SystemVerilogCore.Verilog.ParsedDocument parsed, string selectedModule)
-    {
-        if (parsed?.Root == null) return;
-        SystemVerilogCore.Documents.IVerilogTextDocument? document = parsed.VerilogDocument;
-        if (document == null) return;
-
-        int length = document.Length;
-        foreach (SystemVerilogCore.Verilog.BuildingBlocks.BuildingBlock block
-                 in parsed.Root.BuildingBlocks.Values)
-        {
-            if (block == null) continue;
-            if (string.Equals(block.Name, selectedModule, StringComparison.Ordinal)) continue;
-
-            int start = block.NameReference?.Index ?? -1;
-            int end = block.LastIndexReference?.Index ?? -1;
-            if (start < 0 || end < start) continue;
-
-            // Inclusive end -> exclusive length, clamped to the buffer.
-            int spanLength = Math.Min(end - start + 1, length - start);
-            if (spanLength <= 0) continue;
-
-            document.SetColorAt(start, (byte)SystemVerilogCore.Documents.VerilogColorType.Inactivated, spanLength);
-        }
     }
 
     /// <summary>

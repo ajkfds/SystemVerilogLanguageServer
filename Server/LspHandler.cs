@@ -363,6 +363,7 @@ public sealed partial class LspHandler
     /// </summary>
     private void LoadWorkspaceFiles(CancellationToken cancellationToken)
     {
+        SystemVerilogCore.Global.AppendLog("LSP : LoadWorkspaceFiles",LogColor.Success);
         if (_workspaceLoaded) return;
         _workspaceLoaded = true;
 
@@ -1456,7 +1457,99 @@ public sealed partial class LspHandler
         // statement, a comment, a port connection) therefore pushes nothing.
         if (!string.Equals(shapeBefore, file.TreeShape, StringComparison.Ordinal))
         {
+            // Refresh the instance levels BEFORE telling the client, because the
+            // listing answers from the parse result a node ALREADY holds (it
+            // never parses - see BuildFileNodes). An instance node's children
+            // come from its own parameter-overridden parse, cached on the node
+            // under a key that does not include the text, so after an edit those
+            // cached levels are stale. Pushing first made the client re-fetch the
+            // OLD level and nothing asked again: a newly added instance only
+            // appeared after a manual refresh.
+            RefreshInstanceLevels(file);
             PushHierarchyInvalidated("didChange");
+        }
+    }
+
+    /// <summary>
+    /// Re-parses the instance nodes that stand for a block declared in
+    /// <paramref name="file"/>, so the redraw that follows an edit shows the new
+    /// children.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the edit itself is not enough.</b> <c>didChange</c> re-parses
+    /// <paramref name="file"/>, which updates that file's own instantiation list.
+    /// But the nodes the user is looking at are the INSTANCE nodes elsewhere in
+    /// the tree whose source file is this one, and each of those caches its own
+    /// parameter-overridden parse on the node. A new instantiation inside this
+    /// file therefore has to reach those nodes, not just the file.
+    /// </para>
+    /// <para>
+    /// <b>It uses the existing re-parse-request machinery.</b>
+    /// <c>VerilogItem.ReparseRequested</c> and <c>ParseInstanceItem</c> already
+    /// say "this node is stale, parse it again"; this only marks the right nodes
+    /// and lets <c>ParseIfNeeded</c> do the work, which keeps the "how to parse
+    /// an instance" knowledge in the one place that has it.
+    /// </para>
+    /// <para>
+    /// <b>Bounded.</b> Only the already-materialised item tree is walked (no
+    /// discovery), and the instance parse is keyed by (file, module, overrides),
+    /// so a fan-out design parses the edited module once per distinct override
+    /// set rather than once per node.
+    /// </para>
+    /// </remarks>
+    private void RefreshInstanceLevels(InMemoryFile file)
+    {
+        // Marking the file's own subtree covers the nodes that live UNDER it.
+        // The nodes that live under OTHER files but stand for a block declared
+        // here are reached by the walk below.
+        file.RequestReparseForItems();
+
+        foreach (InMemoryProject project in _core.Projects)
+        {
+            foreach (InMemoryFile candidate in project.FilesInternal)
+            {
+                if (ReferenceEquals(candidate, file)) continue;
+                foreach (SystemVerilogCore.Data.VerilogItem item in candidate.Items.GetSnapShot())
+                {
+                    ReparseInstancesFromFile(item, file);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Re-parses every instance at or below <paramref name="item"/> that stands
+    /// for a block DECLARED in <paramref name="source"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The test is <c>InstancedBuildingBlock.File</c> - the file that declares
+    /// the instantiated module - and <b>not</b> <c>SourceItem</c>. An item's
+    /// <c>SourceItem</c> points at the file the INSTANTIATION is written in
+    /// (inherited from the parent item), which for the node the user is looking
+    /// at is the parent's file, not the edited one. Comparing that would refresh
+    /// nothing: measured, the level stayed on its previous contents.
+    /// </para>
+    /// <para>
+    /// A node whose declaring file is something else is left alone - its cached
+    /// result is still correct.
+    /// </para>
+    /// </remarks>
+    private static void ReparseInstancesFromFile(
+        SystemVerilogCore.Data.VerilogItem item, InMemoryFile source)
+    {
+        if (item is SystemVerilogCore.Data.VerilogInstanceItem instance
+            && ReferenceEquals(instance.InstancedBuildingBlock?.File, source))
+        {
+            instance.RequestReparse();
+            // Parses it now (the redraw follows) and clears the request.
+            instance.ParseIfNeeded?.Invoke(instance);
+        }
+
+        foreach (SystemVerilogCore.Data.VerilogItem child in item.Items.GetSnapShot())
+        {
+            ReparseInstancesFromFile(child, source);
         }
     }
 

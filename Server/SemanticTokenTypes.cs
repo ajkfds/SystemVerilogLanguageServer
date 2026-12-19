@@ -54,6 +54,13 @@ public enum TokenTypes
     /// token type of its own to keep that second colour.
     /// </summary>
     Annotation = 13,
+    /// <summary>
+    /// A building block that is not the one the document is currently shown as
+    /// (<c>ColorType.Inactivated</c>, grey). Clicking an instance node parses
+    /// the file AS that instance, and every other module in the same file is
+    /// greyed out.
+    /// </summary>
+    Inactive = 14,
 }
 
 /// <summary>

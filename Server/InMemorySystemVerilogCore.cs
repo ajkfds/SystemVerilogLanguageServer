@@ -3410,8 +3410,16 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     {
         HierarchyNodeDescriptor descriptor = new()
         {
+            // The instance name; the module it instantiates goes in Detail.
+            //
+            // The tree draws `label` then `detail` muted on the same line, so an
+            // instance must read "u_mid  mid". It used to read "u_mid  u_mid":
+            // DescribeTreeNode returns the node's OWN name for an instance (it
+            // answers the path for a header, the name for an imported package,
+            // and falls through to `node.Name`), so the module name appeared
+            // nowhere and the instance name was printed twice.
             Label = node.Name,
-            Detail = DescribeTreeNode(node),
+            Detail = DescribeNodeDetail(node),
             // Clicking the node opens the node's OWN file, exactly like the
             // editor's NavigatePanel: selecting a module instance shows the
             // instantiated module's source, not the file the instantiation is
@@ -3548,6 +3556,44 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             SystemVerilogCore.Tree.VerilogTreeNodeKind.Header => node.RelativePath,
             _ => node.Name,
         };
+    }
+
+    /// <summary>
+    /// The muted text drawn after a node's label: <b>the instantiated module</b>
+    /// for an instance, the path / name otherwise.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the module name lives here and not in the label.</b> VS Code draws
+    /// <c>label</c> then <c>detail</c> muted on one line, so an instance reads
+    /// <c>u_mid  mid</c>. Before this it read <c>u_mid  u_mid</c>:
+    /// <see cref="DescribeTreeNode"/> answered <c>node.Name</c> for an instance,
+    /// which is the INSTANCE name again, so the module appeared nowhere.
+    /// </para>
+    /// <para>
+    /// The label stays the bare instance name on purpose: the tree's own
+    /// addressing (expand tokens, <c>instancePathSegments</c>, the
+    /// <c>selectHierarchyNode</c> chain) matches children by NAME, and folding
+    /// the module name into the label would make every one of those comparisons
+    /// depend on the display format.
+    /// </para>
+    /// <para>
+    /// The module name comes from
+    /// <see cref="SystemVerilogCore.Data.VerilogInstanceItem.InstancedBuildingBlockName"/>,
+    /// which the factory sets from the instantiation, so it is present even when
+    /// the block does not resolve. A resolved block's own name is preferred,
+    /// because a cross-project instantiation resolves to the DECLARED spelling.
+    /// </para>
+    /// </remarks>
+    private static string? DescribeNodeDetail(IVerilogTreeNode node)
+    {
+        if (node is SystemVerilogCore.Data.VerilogInstanceItem instance)
+        {
+            string? moduleName = instance.InstancedBuildingBlock?.Name
+                ?? instance.InstancedBuildingBlockName;
+            if (!string.IsNullOrEmpty(moduleName)) return moduleName;
+        }
+        return DescribeTreeNode(node);
     }
 
     /// <summary>
@@ -4019,6 +4065,62 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             int endLine = doc.GetLineAt(endIndex);
             if (endLine <= startLine) continue;   // single-line region: nothing to fold
             result.Add((startLine, endLine, string.IsNullOrEmpty(folding.Name) ? null : folding.Name));
+        }
+
+        // One range per BUILDING BLOCK already comes from the parser: every
+        // building block calls `AppendBlock` (`Module.cs` / `Interface.cs` /
+        // `Package.cs` / `Class.cs` / `Program.cs` / `Primitive.cs` /
+        // `Checker.cs`), so `GetFoldRegions()` carries `module .. endmodule` and
+        // the other kinds without any work here. Verified: removing a block loop
+        // added on top of this changed no range.
+        //
+        // What the parser does NOT record is a statement-level `begin/end`
+        // (named or not), so a nested statement block has nothing to fold from.
+        // That is a parser property, not a folding one.
+        //
+        // It DOES record some ranges twice - a module contributes both its own
+        // region and the body's - and VS Code draws one fold arrow per range, so
+        // an exact repeat is a second arrow on the same line. Measured on a
+        // 2-module file: 2 ranges in, 1 distinct pair out.
+        return DeduplicateFoldRanges(result);
+    }
+
+    /// <summary>
+    /// Removes exact duplicate fold ranges (same start AND end line).
+    /// </summary>
+    /// <remarks>
+    /// Only EXACT duplicates are removed. A nested range (a function body inside
+    /// a module) is a different fold and must survive, which is why this compares
+    /// the pair and not just the start line.
+    /// </remarks>
+    private static List<(int StartLine, int EndLine, string? Name)> DeduplicateFoldRanges(
+        List<(int StartLine, int EndLine, string? Name)> ranges)
+    {
+        List<(int StartLine, int EndLine, string? Name)> sorted = new(ranges);
+        sorted.Sort((a, b) =>
+        {
+            int byStart = a.StartLine.CompareTo(b.StartLine);
+            return byStart != 0 ? byStart : a.EndLine.CompareTo(b.EndLine);
+        });
+
+        List<(int StartLine, int EndLine, string? Name)> result = new(sorted.Count);
+        foreach ((int startLine, int endLine, string? name) in sorted)
+        {
+            if (result.Count > 0)
+            {
+                (int prevStart, int prevEnd, string? prevName) = result[result.Count - 1];
+                if (prevStart == startLine && prevEnd == endLine)
+                {
+                    // Keep a label if only the first copy had none (a package /
+                    // class region carries no name, its block region does).
+                    if (prevName == null && name != null)
+                    {
+                        result[result.Count - 1] = (prevStart, prevEnd, name);
+                    }
+                    continue;
+                }
+            }
+            result.Add((startLine, endLine, name));
         }
         return result;
     }
@@ -4744,6 +4846,15 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         BuildSymbolsFromParsedDocument(parsed, CodeDocumentText);
         SetDiagnostics(CollectDiagnostics(parsed));
 
+        // Grey out every OTHER building block of this file.
+        //
+        // The document is being shown AS one instance, so the blocks it does not
+        // stand for are not the code under the caret: the editor paints them
+        // with ColorType.Inactivated. Without this a multi-block file looked
+        // exactly the same after an instance click as before, so the user could
+        // not tell which block the click had parsed as.
+        InactivateOtherBlocks(parsed, moduleName);
+
         // The instance's own result is not the only entry that must exist: the
         // EDITOR reads the opened document through
         //   InstanceTextFile.ParsedDocument
@@ -4758,6 +4869,58 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // ParseInstanceItem (which registers its key the same way), so walking
         // the tree is no longer needed here.
         return true;
+    }
+
+    /// <summary>
+    /// Paints every building block of <paramref name="parsed"/> EXCEPT
+    /// <paramref name="selectedModule"/> with <c>ColorType.Inactivated</c>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>What this expresses.</b> The buffer is being shown AS one instance, so
+    /// the other modules in the same file are not the code the user is looking
+    /// at. The editor greys them out; a multi-block file otherwise looked
+    /// identical before and after an instance click, so there was no way to see
+    /// which block had been parsed as.
+    /// </para>
+    /// <para>
+    /// <b>Why the buffer and not the token stream.</b> Writing into the
+    /// document's colour table means every consumer sees it - semantic tokens,
+    /// the fold regions, a future host - with no second code path. The spans are
+    /// appended AFTER the parse, so they win: <c>NormalizeTokens</c> keeps the
+    /// later span of an overlapping pair.
+    /// </para>
+    /// <para>
+    /// A block's range is its name token through its last token
+    /// (<c>LastIndexReference</c>, which the parser sets on the block's own
+    /// namespace). The range is clamped to the buffer, because a truncated
+    /// parse can leave an end index past the end.
+    /// </para>
+    /// </remarks>
+    private void InactivateOtherBlocks(
+        SystemVerilogCore.Verilog.ParsedDocument parsed, string selectedModule)
+    {
+        if (parsed?.Root == null) return;
+        SystemVerilogCore.Documents.IVerilogTextDocument? document = parsed.VerilogDocument;
+        if (document == null) return;
+
+        int length = document.Length;
+        foreach (SystemVerilogCore.Verilog.BuildingBlocks.BuildingBlock block
+                 in parsed.Root.BuildingBlocks.Values)
+        {
+            if (block == null) continue;
+            if (string.Equals(block.Name, selectedModule, StringComparison.Ordinal)) continue;
+
+            int start = block.NameReference?.Index ?? -1;
+            int end = block.LastIndexReference?.Index ?? -1;
+            if (start < 0 || end < start) continue;
+
+            // Inclusive end -> exclusive length, clamped to the buffer.
+            int spanLength = Math.Min(end - start + 1, length - start);
+            if (spanLength <= 0) continue;
+
+            document.SetColorAt(start, (byte)SystemVerilogCore.Documents.VerilogColorType.Inactivated, spanLength);
+        }
     }
 
     /// <summary>
@@ -5336,6 +5499,21 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
                 continue;
             }
 
+            // An INACTIVE span COVERS what is under it.
+            //
+            // It is not a colour the parser assigned while reading a token; it is
+            // "this whole block is not the one being shown", painted over a range
+            // that is full of keywords / nets / comments. Dropping it as an
+            // overlap (the rule below) made the grey-out disappear entirely, so a
+            // multi-block file looked identical before and after an instance
+            // click.
+            if (token.Type == TokenTypes.Inactive)
+            {
+                DropCovered(result, token);
+                result.Add(token);
+                continue;
+            }
+
             if (result.Count > 0 && token.Start < result[result.Count - 1].End)
             {
                 continue;                               // overlaps an emitted token
@@ -5343,6 +5521,41 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             result.Add(token);
         }
         return result;
+    }
+
+    /// <summary>
+    /// Removes (or trims) the already-emitted tokens that
+    /// <paramref name="cover"/> overlaps, so an overriding span can be emitted
+    /// without breaking the "no overlap" rule.
+    /// </summary>
+    /// <remarks>
+    /// Used by an inactive span, which is painted over a whole building block: it
+    /// overlaps every token inside it. A token that starts before the cover and
+    /// runs into it is TRIMMED rather than dropped, so the code before the block
+    /// keeps its colour.
+    /// </remarks>
+    private static void DropCovered(List<TokenInfo> emitted, TokenInfo cover)
+    {
+        for (int i = emitted.Count - 1; i >= 0; i--)
+        {
+            TokenInfo existing = emitted[i];
+            if (existing.End <= cover.Start) break;     // emitted is sorted
+            if (existing.Start >= cover.End) continue;  // after the cover
+
+            if (existing.Start < cover.Start)
+            {
+                // keep the part before the cover
+                emitted[i] = new TokenInfo
+                {
+                    Start = existing.Start,
+                    End = cover.Start,
+                    Type = existing.Type,
+                };
+                continue;
+            }
+
+            emitted.RemoveAt(i);
+        }
     }
 
     /// <summary>
@@ -5390,6 +5603,13 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     private static int TokenTypePriority(TokenTypes type) => type switch
     {
+        // An INACTIVE span is not a competing colour, it is a cover: it paints
+        // over a whole building block. It must sort FIRST so its range is
+        // emitted before the tokens inside it, which DropCovered then removes.
+        // Sorting it last (the `_ => 12` fallback) made every span inside the
+        // block win the "same start" tie and the cover was dropped as an
+        // overlap - the grey-out silently disappeared.
+        TokenTypes.Inactive => -1,
         TokenTypes.Register => 0,
         TokenTypes.Property => 1,   // net
         TokenTypes.Parameter => 2,
@@ -5466,8 +5686,13 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         SystemVerilogCore.Documents.VerilogColorType.Net => TokenTypes.Property,
         SystemVerilogCore.Documents.VerilogColorType.Variable => TokenTypes.Variable,
         SystemVerilogCore.Documents.VerilogColorType.Parameter => TokenTypes.Parameter,
-        // Anything else (Normal / Inactivated) is a plain reference: the
-        // default foreground, never teal.
+        // A block the document is NOT being shown as: greyed out. Mapping this
+        // to "reference" (what the catch-all used to do) made the other modules
+        // of a multi-block file look exactly like the selected one, so the user
+        // could not tell which block the click had parsed as.
+        SystemVerilogCore.Documents.VerilogColorType.Inactivated => TokenTypes.Inactive,
+        // Anything else (Normal) is a plain reference: the default foreground,
+        // never teal.
         _ => TokenTypes.Reference,
     };
 

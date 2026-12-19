@@ -60,6 +60,14 @@ public sealed partial class LspHandler
         // must stay the default foreground, otherwise every unresolved word in
         // a file the real parser could not handle would turn teal.
         ("reference", SystemVerilogCore.Documents.VerilogColorType.Normal),
+        // "inactive" is the parser's ColorType.Inactivated (#969696): a block
+        // that is NOT the one the document is currently being shown as. When an
+        // instance node is clicked the file is parsed AS that instance, and every
+        // OTHER module in the same file is greyed out - the editor's "invalid
+        // colour". Without its own token type this fell through to "reference"
+        // (the normal foreground), so the other blocks looked exactly like the
+        // selected one.
+        ("inactive", SystemVerilogCore.Documents.VerilogColorType.Inactivated),
         // Comment annotations inside a comment: the editor paints the whole
         // comment with ColorType.Comment and then re-paints the annotation
         // tokens (`@sync`, `:`, the clock name, `@clock`, `@scope ...`) with
@@ -87,6 +95,18 @@ public sealed partial class LspHandler
         // type: mapping them onto "comment" made them indistinguishable from
         // the surrounding comment text in VS Code.
         "annotation",
+        // A block that is not the one the document is being shown as (see the
+        // "inactive" rule in TokenColorMap). It is a real token type rather than
+        // a reuse of "reference", because the two mean opposite things: a
+        // reference is a use site in the code being read, an inactive block is
+        // code that is deliberately greyed out.
+        //
+        // <b>LAST, and it must stay last.</b> This array is indexed by the
+        // `TokenTypes` enum value, so its order IS the wire encoding. Appending
+        // "inactive" before "annotation" (a natural place to put it) shifted
+        // every later index by one and the tokens were decoded as the wrong
+        // type - the grey-out silently vanished and `annotation` colours moved.
+        "inactive",
     };
 
     /// <summary>

@@ -85,18 +85,35 @@ public sealed partial class LspHandler
         // Global.Capacity, so keeping the recent past costs a bounded buffer.
         Global.Enabled = true;
 
-        _ = Task.Run(async () =>
+        // A DEDICATED THREAD, not the thread pool.
+        //
+        // This used to be `Task.Run` + `await Task.Delay`. That looks equivalent
+        // and is not: during `initialize` the workspace parse saturates every
+        // core, and a thread-pool timer callback has to be SCHEDULED before it can
+        // flush. Measured on a 120-file workspace: the first 105 lines arrived at
+        // +246 ms, then NOTHING for 2091 ms, and the rest landed in one burst as
+        // the parse finished - exactly the reported "it all appears at the end".
+        // The lines were queued the whole time; the pump simply had no thread to
+        // run on.
+        //
+        // A dedicated thread costs one thread for the session and is unaffected by
+        // pool starvation, so the tail keeps arriving while the parse runs. It is
+        // background so it cannot keep the process alive.
+        Thread pump = new(() =>
         {
             while (!cancellationToken.IsCancellationRequested)
             {
                 try
                 {
-                    await Task.Delay(LogFlushInterval, cancellationToken).ConfigureAwait(false);
+                    // Blocks this thread only. No continuation, no pool hop, so
+                    // the wake-up does not depend on the pool having a free slot.
+                    if (cancellationToken.WaitHandle.WaitOne(LogFlushInterval)) return;
                 }
-                catch (OperationCanceledException)
+                catch (ObjectDisposedException)
                 {
                     return;
                 }
+
 
                 try
                 {
@@ -108,7 +125,13 @@ public sealed partial class LspHandler
                     // with whatever accumulated since.
                 }
             }
-        }, CancellationToken.None);
+        })
+        {
+            IsBackground = true,
+            // Named so a stack dump / profiler shows what this thread is for.
+            Name = "SystemVerilog log pump",
+        };
+        pump.Start();
     }
 
     /// <summary>

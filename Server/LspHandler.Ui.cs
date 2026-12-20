@@ -696,6 +696,20 @@ public sealed partial class LspHandler
 
 // ---------------------- DTOs ----------------------
 
+/// <summary>
+/// One block the editor should fold: a line range, 0-based and inclusive.
+/// </summary>
+/// <remarks>
+/// Sent with the <c>rtl/reparse</c> reply. The client folds exactly these and
+/// leaves every other fold alone - <b>which</b> block is secondary is parse
+/// knowledge, so the server decides it and the host only performs it.
+/// </remarks>
+public sealed class FoldRangeDto
+{
+    [JsonPropertyName("startLine")] public int StartLine { get; set; }
+    [JsonPropertyName("endLine")] public int EndLine { get; set; }
+}
+
 /// <summary>The result of <c>rtl/ui/open</c>.</summary>
 public sealed class UiOpenResultDto
 {

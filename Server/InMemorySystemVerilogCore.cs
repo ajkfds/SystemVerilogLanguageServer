@@ -4041,6 +4041,60 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
+    /// The line ranges of the building blocks that are NOT the selected one, so
+    /// the editor can start with them folded.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the server decides.</b> "Which block is the one being shown" is
+    /// parse knowledge: the file was parsed AS <c>SelectedInstance.ModuleName</c>.
+    /// The client has no way to derive it, so the ranges travel from here and the
+    /// client only performs the fold.
+    /// </para>
+    /// <para>
+    /// Empty for a plain file parse (nothing is selected, so nothing is
+    /// secondary).
+    /// </para>
+    /// </remarks>
+    internal IReadOnlyList<(int StartLine, int EndLine)> GetOtherBlockFoldRanges()
+    {
+        List<(int StartLine, int EndLine)> result = new();
+        string? selected = SelectedInstance?.ModuleName;
+        if (string.IsNullOrEmpty(selected)) return result;
+
+        SystemVerilogCore.Verilog.ParsedDocument? parsed = _parsedDocument;
+        SystemVerilogCore.Documents.IVerilogTextDocument? doc = parsed?.VerilogDocument;
+        if (parsed?.Root == null || doc == null) return result;
+
+        // The ranges come from the parser's BLOCK fold regions, not from
+        // `Root.BuildingBlocks`.
+        //
+        // <b>An instance parse only registers the SELECTED block</b> - every other
+        // module is skipped by `Root.skipBlock` and never becomes a BuildingBlock
+        // in the result. So iterating `BuildingBlocks` and skipping the selected
+        // name yields NOTHING (measured: empty ranges for all three clicks). The
+        // parser does record a fold region per block, name included, so that is
+        // where "which blocks exist in this file" can be read.
+        foreach (SystemVerilogCore.Documents.VerilogFoldRegion folding in doc.GetFoldRegions())
+        {
+            // A named region IS a building block (`Module.cs` / `Interface.cs` /
+            // ... pass the block's name to AppendBlock). Anonymous regions are
+            // statement blocks, which are not what this folds.
+            if (string.IsNullOrEmpty(folding.Name)) continue;
+            if (string.Equals(folding.Name, selected, StringComparison.Ordinal)) continue;
+
+            int startLine = doc.GetLineAt(folding.StartIndex);
+            int endIndex = folding.LastIndex;
+            if (endIndex < folding.StartIndex) continue;
+            if (endIndex > doc.Length) endIndex = doc.Length;
+            int endLine = doc.GetLineAt(endIndex);
+            if (endLine <= startLine) continue;
+            result.Add((startLine, endLine));
+        }
+        return result;
+    }
+
+    /// <summary>
     /// LSP textDocument/foldingRange support: the fold regions the parser
     /// recorded on the document (begin/end, module/endmodule, ...). Returned as
     /// (startLine, endLine) pairs so the LSP layer does not need the editor's
@@ -4239,6 +4293,18 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // Timed so the log shows how long a parse actually took. The clock read
         // is two calls per parse, which is nothing next to the parse itself.
         System.Diagnostics.Stopwatch stopwatch = System.Diagnostics.Stopwatch.StartNew();
+
+        // Drop what the PREVIOUS parse wrote before this one appends to it.
+        //
+        // Both lists are append-only during a parse, so re-parsing into the same
+        // buffer stacked the new spans on top of the old ones. Measured on a file
+        // declaring modA/modB/modC, clicking the instances in turn:
+        //   u_a: 72 spans (28 inactive)  - correct
+        //   u_b: 111 spans (56 inactive) - modA still greyed from the last click
+        //   u_c: 150 spans (84 inactive) - everything grey
+        // which is the reported "clicking A, B or C greys out ALL modules". The
+        // fold regions grew the same way (6 → 9 → 12).
+        _codeDocument.ResetParserOutput();
 
         // The real parser is async but free of UI dependencies; the query
         // path is synchronous, so block here (no dispatcher => no deadlock).
@@ -4793,6 +4859,12 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             // Same reason as ParseSystemVerilog: the instance node the click path
             // walks is an editor item built from the plugin file, so the parse has
             // to register that file (see the note there).
+            // Drop the previous parse's spans before this one appends to them
+            // (see BuildSymbols). Without it, clicking instance A then B left A's
+            // "inactive" spans in place, so B's module was greyed too - measured:
+            // 72 → 111 → 150 colour spans for three clicks.
+            _codeDocument.ResetParserOutput();
+
             InMemoryFile? previousBuild = _buildingFile.Value;
             _buildingFile.Value = this;
             try

@@ -1081,6 +1081,18 @@ public sealed partial class LspHandler
         }
         PushDiagnostics(project, uri);
 
+        // The parse result changed, so the CLIENT's colour table is stale - and
+        // it has no way to know that. `provideDocumentSemanticTokens` runs only
+        // when VS Code asks, and it asks when the TEXT changes; `rtl/reparse`
+        // re-parses the same text with a different block selected, so nothing
+        // asked again and the previous click's colours stayed on screen
+        // (measured: clicking A, B then C left every module grey, because the
+        // first click's "A is inactive" table was never replaced).
+        //
+        // `semanticTokens/refresh` is the LSP way to say "ask me again": the
+        // client re-runs its provider for the visible editors.
+        PushSemanticTokensRefresh();
+
         // PHASE 1, on this thread: materialise the one level the user clicked
         // and push it, so the children exist BEFORE the client's rtl/hierarchy
         // request arrives. This is the difference the user sees - the tree used
@@ -1116,7 +1128,31 @@ public sealed partial class LspHandler
         // stays cheap.
         _core.StartHierarchyWalk(walkRoot);
 
-        return new { parsed = true, instance = parsedAsInstance };
+        // Which blocks the editor should FOLD, because they are not the one the
+        // document is now shown as.
+        //
+        // The client cannot derive this: "which block is selected" is parse
+        // knowledge. So the ranges travel with the reply and the client only
+        // performs the fold. A plain file parse returns none (nothing is
+        // secondary), and the client then leaves the folding alone.
+        return new
+        {
+            parsed = true,
+            instance = parsedAsInstance,
+            foldRanges = ToFoldRangeDto(file.GetOtherBlockFoldRanges()),
+        };
+    }
+
+    /// <summary>The fold ranges as the client receives them.</summary>
+    private static List<FoldRangeDto> ToFoldRangeDto(
+        IReadOnlyList<(int StartLine, int EndLine)> ranges)
+    {
+        List<FoldRangeDto> result = new(ranges.Count);
+        foreach ((int startLine, int endLine) in ranges)
+        {
+            result.Add(new FoldRangeDto { StartLine = startLine, EndLine = endLine });
+        }
+        return result;
     }
 
     /// <summary>
@@ -2674,6 +2710,35 @@ public sealed partial class LspHandler
     }
 
     // ---------------------- diagnostics push ----------------------
+
+    /// <summary>
+    /// Asks the client to re-run its semantic-token provider.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why a push is the only way.</b> A client asks for semantic tokens when
+    /// the TEXT changes. <c>rtl/reparse</c> re-parses the SAME text with a
+    /// different building block selected, so the client has no reason to ask
+    /// again - and the colours of the previous selection stay on screen. This
+    /// notification is LSP's "ask me again".
+    /// </para>
+    /// <para>
+    /// The client re-runs the provider for the editors it is showing, so the
+    /// scope is "whatever is visible"; the server does not name a document
+    /// because the notification carries no parameters in the protocol.
+    /// </para>
+    /// <para>
+    /// A no-op until the host injects a <see cref="NotificationSender"/>, so the
+    /// tests and the headless hosts are unaffected.
+    /// </para>
+    /// </remarks>
+    private void PushSemanticTokensRefresh()
+    {
+        Action<LspMessage>? sender = NotificationSender;
+        if (sender == null) return;
+
+        sender(new LspMessage { Method = "semanticTokens/refresh" });
+    }
 
     /// <summary>
     /// Publishes the document's diagnostics to the client as a

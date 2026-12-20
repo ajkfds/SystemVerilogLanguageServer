@@ -4340,15 +4340,33 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
-    /// Writes one line about the parse that just finished.
+    /// Writes one line about the parse that just finished: <b>when, which key,
+    /// how long</b>.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// <b>Why the log and not a diagnostic.</b> A parse SUCCEEDING is not a
-    /// problem, so it must not reach the Problems pane; but "which file was just
-    /// re-parsed, how long did it take, how many messages did it produce" is
-    /// exactly what a live tail is for. Only the summary goes here - the messages
-    /// themselves already travel as diagnostics.
+    /// <b>Why the key and not the file name.</b> One file can declare several
+    /// modules, and each of them can be parsed separately (an instance click
+    /// parses the file AS one module, with that instantiation's parameter
+    /// overrides). A log that names only the file cannot tell those apart - three
+    /// parses of one <c>abc.sv</c> read as three identical lines. The key is the
+    /// identity the parse cache itself uses
+    /// (<see cref="SystemVerilogCore.Verilog.ParsedDocument.KeyGenerator"/>:
+    /// <c>project/path[:module[:PARAM=value,...]]</c>), so a line in the log can be
+    /// matched to a parse result without guessing.
+    /// </para>
+    /// <para>
+    /// <b>Why no error / warning counts.</b> They are already in the Messages
+    /// pane and in the editor's diagnostics, and they are not what this log is
+    /// for: the question it answers is "what was parsed, and how expensive was
+    /// it". Repeating the counts here made the timing - the only thing this line
+    /// has that nothing else shows - the hardest part to read.
+    /// </para>
+    /// <para>
+    /// The timestamp is added by the host when the line is written (see
+    /// <see cref="SystemVerilogCore.Global.AppendLog(string,
+    /// SystemVerilogCore.LogColor)"/> and the client's <c>formatTime</c>), so it
+    /// is not part of the message text.
     /// </para>
     /// <para>
     /// Called from <see cref="BuildSymbols"/>, i.e. from whatever thread asked for
@@ -4362,18 +4380,11 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         SystemVerilogCore.Parsing.VerilogParseMode parseMode,
         System.TimeSpan elapsed)
     {
-        int errors = parsedDoc.ErrorCount;
-        int warnings = parsedDoc.WarningCount;
-
-        SystemVerilogCore.LogColor color = errors > 0
-            ? SystemVerilogCore.LogColor.Error
-            : warnings > 0 ? SystemVerilogCore.LogColor.Warning : SystemVerilogCore.LogColor.Success;
-
         // Index-only is a different job (names and ports, bodies skipped), so it
-        // is labelled differently: otherwise "0 errors" on an index parse would
-        // look like the file had been fully checked. The flag is read from the
-        // field, not derived from the parse mode, because the index pass runs in
-        // LoadParse mode (it is the same parser, told to stop at the header).
+        // is labelled differently: otherwise an index parse would look like a
+        // full parse of the same key. The flag is read from the field, not derived
+        // from the parse mode, because the index pass runs in LoadParse mode (it
+        // is the same parser, told to stop at the header).
         string mode = _indexOnly
             ? "index"
             : parseMode switch
@@ -4385,9 +4396,14 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
                 _ => "parse",
             };
 
+        // The key, not the file name: it is what distinguishes "the file" from
+        // "the file parsed as module M with these overrides".
+        string key = parsedDoc.Key;
+        if (string.IsNullOrEmpty(key)) key = LogName;
+
         SystemVerilogCore.Global.AppendLog(
-            $"{mode} {LogName}: {errors} error(s), {warnings} warning(s), {elapsed.TotalMilliseconds:F0} ms",
-            color);
+            $"{mode} {key} {elapsed.TotalMilliseconds:F0} ms",
+            SystemVerilogCore.LogColor.Info);
     }
 
     /// <summary>

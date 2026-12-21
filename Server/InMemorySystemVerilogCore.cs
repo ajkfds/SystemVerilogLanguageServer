@@ -3338,7 +3338,22 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         string? moduleName = instantiation.SourceName;
         Dictionary<string, SystemVerilogCore.Verilog.Expressions.Expression>? overrides =
             instantiation.ParameterOverrides;
-        if (string.IsNullOrEmpty(moduleName) || overrides == null) return null;
+        if (string.IsNullOrEmpty(moduleName) || overrides == null)
+        {
+            // <b>Say why, in the log.</b> This is the path that used to be
+            // completely silent: the node then fell back to the file's plain
+            // parse, so expanding it listed the wrong level and the parse log
+            // showed nothing at all - indistinguishable from "the click did
+            // nothing". Naming the reason is what makes the reported symptom
+            // diagnosable instead of mysterious.
+            SystemVerilogCore.Global.AppendLog(
+                "instance " + source.Id + " skipped: "
+                    + (string.IsNullOrEmpty(moduleName)
+                        ? "the instantiation names no module"
+                        : "the instantiation carries no parameter-override table"),
+                SystemVerilogCore.LogColor.Warning);
+            return null;
+        }
 
         // Reuse the parse result this (file, module, overrides) triple already
         // produced.
@@ -3835,9 +3850,51 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
                 $"rtl/hierarchy: instance parse failed for {item.Name}: {ex.Message}");
         }
 
+        // <b>Do NOT stamp a FALLBACK result as current.</b>
+        //
+        // When the instance parse fails (or yields nothing), this used to fall
+        // back to the file's PLAIN parse and then record the source version -
+        // which says "this node is parsed and current". The plain parse has no
+        // parameter overrides and, for a multi-module file, describes whichever
+        // block the plain parse selected, so listing its children produced an
+        // empty level. Worse, the stamp then made every later expand skip the
+        // parse entirely (see the IsInstanceParseCurrent return above): the click
+        // produced no children AND wrote nothing to the parse log, forever, until
+        // the file was edited. That is the reported "sometimes expanding shows no
+        // children and the parse log stays empty" - it was intermittent because
+        // it depended on which call happened to win the first parse.
+        //
+        // A fallback is still better than leaving the node empty (the arrow would
+        // disappear), so the result is assigned - but WITHOUT the stamp, so the
+        // next expand tries the real instance parse again.
+        // <b>Do NOT stamp a FALLBACK result as current.</b>
+        //
+        // When the instance parse yields nothing, this used to fall back to the
+        // file's PLAIN parse and then record the source version - which says
+        // "this node is parsed and current". The plain parse has no parameter
+        // overrides, so listing its children produces the wrong (often empty)
+        // level. Worse, the stamp then made every later expand SKIP the parse
+        // (see the IsInstanceParseCurrent return above): the click produced no
+        // children AND wrote nothing to the parse log, until the file was edited.
+        // That is the reported "sometimes expanding shows no children and the
+        // parse log stays empty" - intermittent because it depended on which call
+        // happened to win the first parse.
+        //
+        // A fallback is still better than leaving the node empty (the expand
+        // arrow would disappear), so the result is assigned - but WITHOUT the
+        // stamp, so the next listing retries the real instance parse.
         instance.ParsedResult = parsed ?? source.ParsedDocument;
-        instanceParseVersion.AddOrUpdate(
-            instance, new InstanceParseStamp { Version = source.DocumentVersion });
+        if (parsed != null)
+        {
+            instanceParseVersion.AddOrUpdate(
+                instance, new InstanceParseStamp { Version = source.DocumentVersion });
+        }
+        else
+        {
+            // No stamp: the node stays "not parsed as this instance", so the
+            // next listing retries instead of trusting the fallback.
+            instanceParseVersion.Remove(instance);
+        }
 
         // The node is parsed and describes the current text, so a re-parse pass
         // can skip it (see VerilogItem.ReparseRequested).

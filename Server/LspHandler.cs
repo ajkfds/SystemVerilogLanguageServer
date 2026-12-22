@@ -54,6 +54,89 @@ public sealed partial class LspHandler
     private bool _workspaceLoaded;
 
     /// <summary>
+    /// How far the workspace preparation has got, and what a request can wait on.
+    /// </summary>
+    /// <remarks>
+    /// <b>Why the preparation is a state and not just a task.</b> Some requests
+    /// are correct with a partial workspace (the tree, hover, tokens - all of
+    /// them answer from what is registered and get a push later) and one is not
+    /// (the whole-design analysis, where a partial answer is a WRONG answer).
+    /// Carrying the state is what lets each of them choose, instead of the
+    /// server deciding once for all of them.
+    /// </remarks>
+    private readonly WorkspacePreparation _preparation = new();
+
+    /// <summary>
+    /// The preparation state, for the tests and for
+    /// <see cref="WaitForWorkspaceReady"/>.
+    /// </summary>
+    internal WorkspacePreparationState PreparationState => _preparation.State;
+
+    /// <summary>
+    /// Waits until the workspace preparation has settled, or gives up.
+    /// </summary>
+    /// <returns>
+    /// True when it settled; false on timeout or cancellation.
+    /// </returns>
+    /// <remarks>
+    /// <b>Only the whole-design analysis calls this.</b> Everything else answers
+    /// from what is registered, which is what keeps a big checkout's first minute
+    /// usable instead of blank. A caller that gets false must report the result as
+    /// incomplete (<c>HierarchyAnalysisResult.WasCancelled</c>) rather than
+    /// pretend it covered the design.
+    /// </remarks>
+    internal bool WaitForWorkspaceReady(TimeSpan timeout, CancellationToken cancellationToken)
+        => _preparation.WaitForSettled(timeout, cancellationToken);
+
+    /// <summary>
+    /// Pushes the preparation state to the client, so "the tree is still filling
+    /// in" is visible instead of looking like a broken session.
+    /// </summary>
+    /// <remarks>
+    /// A vendor notification like <c>rtl/log</c>, and deliberately optional for
+    /// the client: a client that ignores it behaves exactly as before (it redraws
+    /// on <c>rtl/hierarchyInvalidated</c>, which is pushed at every transition
+    /// that changes what the tree shows).
+    /// </remarks>
+    private void PushWorkspaceState()
+    {
+        Action<LspMessage>? sender = NotificationSender;
+        if (sender == null) return;
+
+        try
+        {
+            sender(new LspMessage
+            {
+                Method = "rtl/workspaceState",
+                Params = new WorkspaceStateNotification
+                {
+                    State = DescribePreparationState(_preparation.State),
+                    Files = _preparation.FileCount,
+                    Indexed = _preparation.IndexedCount,
+                    Parsed = _preparation.ParsedCount,
+                },
+            });
+        }
+        catch (Exception ex)
+        {
+            // A push failure must not stop the preparation: the state is also
+            // readable through the hierarchy's own invalidations.
+            Console.Error.WriteLine($"rtl/workspaceState push failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>The wire spelling of a preparation state.</summary>
+    private static string DescribePreparationState(WorkspacePreparationState state) => state switch
+    {
+        WorkspacePreparationState.Scanning => "scanning",
+        WorkspacePreparationState.Indexing => "indexing",
+        WorkspacePreparationState.Parsing => "parsing",
+        WorkspacePreparationState.Ready => "ready",
+        WorkspacePreparationState.Failed => "failed",
+        _ => "notStarted",
+    };
+
+    /// <summary>
     /// URIs the client currently has open (didOpen .. didClose). Used by the
     /// workspace rescan so a file that is being edited is never dropped from
     /// the project just because it disappeared from disk temporarily.
@@ -124,6 +207,82 @@ public sealed partial class LspHandler
             (file, parsedDocument, index, name, argument, selectionStart, selectionEnd) =>
                 contribution.BuildSnippet(
                     file, parsedDocument, index, name, argument, selectionStart, selectionEnd);
+    }
+
+    /// <summary>
+    /// Installs the host's hierarchy-analysis hook into the UI-free menu
+    /// builders.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why a builder delegate and not a direct call.</b> A contributed menu
+    /// row is invoked by <c>NavigateNodeMenuBuilder</c>, which lives in
+    /// SystemVerilogCore and must not know the language server. It exposes
+    /// <c>HierarchyAnalysisRequested</c> for exactly this, the same shape as
+    /// <c>ContributedRowInvoker</c>.
+    /// </para>
+    /// <para>
+    /// <b>The hook runs the server's own walk.</b> It is implemented by
+    /// <see cref="AnalyzeHierarchyFor"/>, i.e. the same method the standard
+    /// Simulation Setup row calls - so a host's row and the built-in row cannot
+    /// scan the design twice, and the host cannot implement the walk itself
+    /// (every type it would need is internal).
+    /// </para>
+    /// </remarks>
+    internal void InstallHierarchyAnalysis()
+    {
+        Func<
+            SystemVerilogCore.Data.HierarchyAnalysisRequest,
+            SystemVerilogCore.Data.HierarchyAnalysisResult?>? hook = Options.HierarchyAnalysis;
+        if (hook == null) return;
+
+        SystemVerilogCore.Menus.NavigateNodeMenuBuilder.HierarchyAnalysisRequested =
+            request =>
+            {
+                // The host's return value is only the signal that it wants an
+                // analysis (it cannot run one itself - every type it would need
+                // is internal). The SERVER then performs the walk and reports the
+                // counts the host reads.
+                if (hook(request) == null) return null;
+
+                InMemoryFile? file = ResolveHierarchyAnalysisFile(request);
+                InMemorySystemVerilogCore.HierarchyAnalysisReport report =
+                    AnalyzeHierarchyFor(file, request, request.ParseAllItems);
+
+                return new SystemVerilogCore.Data.HierarchyAnalysisResult
+                {
+                    ParsedInstanceCount = report.ParsedInstanceCount,
+                    VisitedFileCount = report.VisitedFileCount,
+                    WasCancelled = report.WasCancelled,
+                    WasTruncated = report.WasTruncated,
+                    UnresolvedNames = report.UnresolvedNames,
+                };
+            };
+    }
+
+    /// <summary>
+    /// The file a host's analysis request starts from, or null for "every
+    /// project".
+    /// </summary>
+    /// <remarks>
+    /// Resolved through the URI the request carries, which for an instance is
+    /// the file the instance chain's ROOT lives in - the same addressing the
+    /// tree uses, so the walk lands on the node the user clicked.
+    /// </remarks>
+    private InMemoryFile? ResolveHierarchyAnalysisFile(
+        SystemVerilogCore.Data.HierarchyAnalysisRequest request)
+    {
+        if (string.IsNullOrEmpty(request.Uri)) return null;
+
+        string normalized = NormalizeUri(request.Uri);
+        InMemoryProject project = GetOrCreateProjectForUri(normalized);
+        InMemoryFile? file = TryLoadFileFromDisk(project, normalized);
+
+        // The instance chain has to be walked as that instance, so the file is
+        // parsed with the chain's overrides before the walk reads it. The walk
+        // itself parses each level it needs; this only makes the ROOT available.
+        file?.EnsureBuiltForResolve();
+        return file;
     }
 
     private void RegisterDefaultHandlers()
@@ -231,18 +390,28 @@ public sealed partial class LspHandler
     private object? HandleInitialize(JsonElement parameters, CancellationToken cancellationToken)
     {
         CollectWorkspaceRoots(parameters);
-        // A failure while preparing the workspace must never fail the
-        // initialize handshake: the client would drop the session and the RTL
-        // hierarchy view would stay empty forever. Answer with capabilities and
-        // degrade gracefully instead.
+
+        // <b>The scan and the parse are NOT done here.</b> They used to be, and a
+        // large checkout then blocked this response for minutes - the client gives
+        // the handshake 120 seconds and drops the session after that, which is why
+        // the RTL Hierarchy stayed empty with nothing in the log.
+        //
+        // What stays synchronous is only what a later request needs to FIND its
+        // project: registering the roots and building the (empty) item tree reads
+        // no files.
         try
         {
-            LoadWorkspaceFiles(cancellationToken);
+            RegisterWorkspaceProjects();
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"workspace preparation failed: {ex}");
+            Console.Error.WriteLine($"workspace registration failed: {ex}");
         }
+
+        // The work itself runs after the answer is on its way (see
+        // StartWorkspacePreparation).
+        StartWorkspacePreparation(cancellationToken);
+
         return new InitializeResult
         {
             Capabilities = new ServerCapabilities
@@ -357,25 +526,27 @@ public sealed partial class LspHandler
     }
 
     /// <summary>
-    /// Scans the workspace roots recursively and loads every SystemVerilog
-    /// / Verilog source file from disk into the in-memory project so
-    /// cross-file definitions resolve even for never-opened documents.
+    /// Registers one project per workspace root, WITHOUT reading any file.
     /// </summary>
-    private void LoadWorkspaceFiles(CancellationToken cancellationToken)
+    /// <remarks>
+    /// <para>
+    /// <b>This is the part of the old workspace load that has to happen inside
+    /// <c>initialize</c>.</b> A later <c>didOpen</c> (or a hierarchy request)
+    /// resolves its project from the path, so the project has to exist and know
+    /// its root before the first request arrives. None of that touches the disk:
+    /// it creates an empty item tree whose root is the workspace folder.
+    /// </para>
+    /// <para>
+    /// The project is keyed by ROOT, not by folder name: the name space of a
+    /// project holds exactly the declarations of the files below its root, so two
+    /// folders may declare the same module name without colliding, and a module of
+    /// another folder is invisible here unless the instantiation names it with
+    /// <c>// @project &lt;folder name&gt;</c>.
+    /// </para>
+    /// </remarks>
+    private void RegisterWorkspaceProjects()
     {
-        SystemVerilogCore.Global.AppendLog("LSP : LoadWorkspaceFiles",LogColor.Success);
-        if (_workspaceLoaded) return;
-        _workspaceLoaded = true;
-
-        // One project per workspace folder: this is the language-server
-        // equivalent of the editor's per-project Global.Projects, and it is what
-        // makes `// @project <folder name>` work across a multi-root workspace.
-        //
-        // The project is keyed by ROOT, not by folder name: the name space of a
-        // project holds exactly the declarations of the files below its root, so
-        // two folders may declare the same module name without colliding, and a
-        // module of another folder is invisible here unless the instantiation
-        // names it with `// @project <folder name>`.
+        SystemVerilogCore.Global.AppendLog("LSP : RegisterWorkspaceProjects", LogColor.Success);
         foreach (string root in _workspaceRoots)
         {
             InMemoryProject project = _core.GetOrCreateProjectForRoot(root);
@@ -389,6 +560,72 @@ public sealed partial class LspHandler
             // through that tree (WordScanner.parseInclude).
             project.RebuildItemTree();
         }
+    }
+
+    /// <summary>
+    /// Starts the workspace preparation (scan, index, parse) and returns
+    /// immediately.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why a thread and not the message loop.</b> The preparation is long and
+    /// must not delay the next request: the client asks for the tree as soon as
+    /// <c>initialize</c> answers, and a client that gets no answer for two minutes
+    /// drops the session. Running it on a dedicated background thread also keeps
+    /// the log pump (which has its own thread for the same reason) able to report
+    /// progress while the parse saturates the pool.
+    /// </para>
+    /// <para>
+    /// The state it publishes is what <see cref="WaitForWorkspaceReady"/> waits
+    /// for, and what the client sees through <c>rtl/workspaceState</c>.
+    /// </para>
+    /// </remarks>
+    private void StartWorkspacePreparation(CancellationToken cancellationToken)
+    {
+        if (_workspaceLoaded) return;
+        _workspaceLoaded = true;
+
+        _preparation.SetState(WorkspacePreparationState.Scanning);
+
+        Thread thread = new(() => RunWorkspacePreparation(cancellationToken))
+        {
+            IsBackground = true,
+            Name = "SystemVerilog workspace preparation",
+        };
+        thread.Start();
+    }
+
+    /// <summary>
+    /// The body of the preparation thread.
+    /// </summary>
+    /// <remarks>
+    /// <b>Every stage reports before it runs</b>, so a client watching
+    /// <c>rtl/workspaceState</c> sees "scanning" while the scan is still going
+    /// rather than after it finished. A failure is a <c>Failed</c> state and not
+    /// an exception: the files registered before it are still usable, and a
+    /// session that answers from a partial workspace is better than one that
+    /// claims to be ready and is not.
+    /// </remarks>
+    private void RunWorkspacePreparation(CancellationToken cancellationToken)
+    {
+        try
+        {
+            LoadWorkspaceFiles(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"workspace preparation failed: {ex}");
+            _preparation.SetState(WorkspacePreparationState.Failed);
+            PushWorkspaceState();
+            return;
+        }
+    }
+
+    /// <summary>
+    /// Scans, indexes and parses the workspace roots.
+    /// </summary>
+    private void LoadWorkspaceFiles(CancellationToken cancellationToken)
+    {
 
         // initialize must answer immediately: reading and parsing every source
         // file of a large workspace (this repository has >1000 .sv files under
@@ -400,18 +637,19 @@ public sealed partial class LspHandler
         Console.Error.WriteLine($"workspace roots: {string.Join(", ", _workspaceRoots)}");
         if (_workspaceRoots.Count == 0) return;
 
-        // Listing the files is cheap; parsing them is not. For a small project
-        // the parse also runs here so cross-file references resolve immediately.
-        // A large workspace (thousands of sources) is parsed in the background
-        // instead: blocking initialize for minutes is what left the hierarchy
-        // view empty, and each file is parsed lazily on expansion anyway.
         // Scan every project (one per workspace root). A file belongs to the
         // project whose root contains it, so the scan has to run per root.
         List<InMemoryFile> added = new();
         foreach (InMemoryProject project in _core.Projects)
         {
             added.AddRange(ScanWorkspaceFiles(project, CancellationToken.None));
+            _preparation.SetCounts(added.Count, 0, 0);
         }
+
+        // The tree is drawn from the directory listing, so the scan alone already
+        // makes it show something: tell the client now rather than after the
+        // index pass.
+        PushHierarchyInvalidated("workspaceScanned");
 
         // The FIRST load only needs to know which names each file declares: the
         // hierarchy shows building blocks until the user clicks one, and that
@@ -419,30 +657,59 @@ public sealed partial class LspHandler
         // StartHierarchyWalk). So this pass is an INDEX parse (a header scan per
         // file, bodies skipped) instead of a full one - which is what makes a
         // project with many files/instances show its tree quickly.
+        _preparation.SetState(WorkspacePreparationState.Indexing);
+        PushWorkspaceState();
         IndexFiles(added, CancellationToken.None);
+        _preparation.SetIndexedCount(added.Count);
 
-        // The full parse still runs, in the background, so cross-file
-        // resolution (references, diagnostics, snippets) sees whole files
-        // without the user having to click through the design first. It is
-        // deliberately behind the index pass and cancellable, so the tree is
-        // never blocked by it.
-        if (added.Count <= Options.MaxEagerParseFiles)
+        // The full parse runs next, still off the request path. It is what makes
+        // cross-file resolution (references, diagnostics, snippets) see whole
+        // files without the user clicking through the design first.
+        //
+        // The eager threshold keeps its meaning: at or below it the full parse is
+        // what "preparation" waits for, above it the workspace is announced as
+        // ready once the INDEX is complete and the parse continues in the
+        // background (a huge checkout should not keep the analysis waiting for
+        // minutes). Either way `initialize` has already answered.
+        bool eager = added.Count <= Options.MaxEagerParseFiles;
+        if (eager)
         {
+            _preparation.SetState(WorkspacePreparationState.Parsing);
+            PushWorkspaceState();
             ParseFiles(added, CancellationToken.None);
+            _preparation.SetParsedCount(added.Count);
+            _preparation.SetState(WorkspacePreparationState.Ready);
+            PushWorkspaceState();
+            PushHierarchyInvalidated("workspaceReady");
             return;
         }
 
         Options.WriteLog(
             $"workspace: {added.Count} files, full parse in background (eager threshold {Options.MaxEagerParseFiles})");
+        _preparation.SetState(WorkspacePreparationState.Ready);
+        PushWorkspaceState();
+        PushHierarchyInvalidated("workspaceReady");
         Task.Run(() =>
         {
             try
             {
+                _preparation.SetState(WorkspacePreparationState.Parsing);
+                PushWorkspaceState();
                 ParseFiles(added, CancellationToken.None);
+                _preparation.SetParsedCount(added.Count);
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"background workspace parse failed: {ex.Message}");
+            }
+            finally
+            {
+                // Back to Ready: the session was usable before this parse and
+                // still is. The parsed count is what tells the client the design
+                // is fully described now.
+                _preparation.SetState(WorkspacePreparationState.Ready);
+                PushWorkspaceState();
+                PushHierarchyInvalidated("workspaceParsed");
             }
         });
     }
@@ -734,8 +1001,16 @@ public sealed partial class LspHandler
                 if (IsInSkippedDirectory(root, file, skippedDirectories)) continue;
 
                 string uri = PathToUri(file);
-                // an open document is authoritative: do not overwrite the
-                // buffered (possibly unsaved) text with the on-disk copy
+                // An open document is authoritative: do not overwrite the
+                // buffered (possibly unsaved) text with the on-disk copy.
+                //
+                // <b>Re-checked right before reading, not only at enumeration.</b>
+                // The scan now runs in the background, so a `didOpen` can land
+                // between the directory listing and this read. Checking once at
+                // the top of the loop (what this used to do) left a window in
+                // which the disk copy replaced the buffer the user had just
+                // opened - and because the buffer is only re-read from disk on
+                // didClose, the user's own text was silently lost.
                 if (_openUris.Contains(uri)) continue;
 
                 try
@@ -1274,6 +1549,12 @@ public sealed partial class LspHandler
         bool isSystemVerilog = languageId.IndexOf("systemverilog", StringComparison.OrdinalIgnoreCase) >= 0;
 
         InMemoryProject project = GetOrCreateProjectForUri(uri);
+        // <b>Register the URI BEFORE touching the project.</b> The background
+        // scan skips a file whose URI is in this set, and it re-checks the set
+        // immediately before reading the file - so as long as the add happens
+        // first, the scan either skips this file or the buffer below wins. Doing
+        // it in the other order let the scan's on-disk copy replace the text the
+        // user had just opened.
         _openUris.Add(uri);
         InMemoryFile file = project.AddOrUpdateFile(
             uri, UriToAbsolutePath(uri), text, isSystemVerilog,
@@ -1455,6 +1736,10 @@ public sealed partial class LspHandler
         // parsing the PREVIOUS text, so letting it finish would publish nodes
         // for code that no longer exists. The next click starts a fresh one.
         _core.CancelHierarchyWalk();
+        // An edit during preparation means "ready" may never arrive (the
+        // workspace keeps changing), so anything waiting for it is released and
+        // answers from what is registered - see WorkspacePreparation.ReleaseWaiters.
+        _preparation.ReleaseWaiters();
 
         // What the tree showed for this file BEFORE the edit, so the re-parse
         // below can tell a structural edit (an instance added / removed /

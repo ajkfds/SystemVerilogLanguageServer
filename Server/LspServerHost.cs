@@ -61,6 +61,13 @@ public static class LspServerHost
         // the first request can arrive, so the very first rtl/hierarchyMenu
         // already lists them.
         handler.InstallMenuContribution();
+        // The host's hierarchy-analysis hook: it runs the SERVER's walk (see
+        // LspServerOptions.HierarchyAnalysis), so a contributed row never scans
+        // the design a second time.
+        handler.InstallHierarchyAnalysis();
+        // The per-project settings hook, installed before any project can be
+        // created so the very first parse already sees the host's tables.
+        core.ConfigureProjectSettings = options.ConfigureProjectSettings;
         LspStreamReader reader = new(input);
         LspStreamWriter writer = new(output);
 

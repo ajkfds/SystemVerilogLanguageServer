@@ -116,6 +116,67 @@ public sealed class LspServerOptions
     public Func<UiFormRequest, SystemVerilogCore.Ui.IUiController?>? FormFactory { get; set; }
 
     /// <summary>
+    /// Analyses the instance hierarchy the host names and reports what it did,
+    /// or null when the host does not want the analysis.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why this exists.</b> The built-in "Simulation Setup (files)" row walks
+    /// the design down to its leaves before it collects the compile list, because
+    /// a node nobody expanded has no parse result and everything below it would
+    /// be missing. A host that adds its OWN row (a wrapper's "Run Simulation",
+    /// a file-list writer, a lint pass) needs the same thing - and the walk is
+    /// the part it cannot do: the rules that make it terminate (path-local cycle
+    /// detection, the depth cap, the re-parse flags, the foreground yield) live
+    /// in the server, and a second implementation would drift.
+    /// </para>
+    /// <para>
+    /// <b>So the host does not walk.</b> It asks here, and the server runs the
+    /// very same walk the standard row runs. That is what keeps the two from
+    /// scanning the design twice: there is only one walk, and it is not
+    /// reachable from the host any other way.
+    /// </para>
+    /// <para>
+    /// <b>Fallback is the rule</b>, exactly like <see cref="FormFactory"/>: the
+    /// hook returns null for a request it does not own, and the server then does
+    /// nothing (no row changes behaviour, no walk runs).
+    /// </para>
+    /// </remarks>
+    public Func<
+        SystemVerilogCore.Data.HierarchyAnalysisRequest,
+        SystemVerilogCore.Data.HierarchyAnalysisResult?>? HierarchyAnalysis { get; set; }
+
+    /// <summary>
+    /// Configures a project's parser settings right after they are created, or
+    /// null to leave every default in place.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why an <see cref="Action{T1,T2}"/> and not a factory.</b> The settings
+    /// type (<c>VerilogProjectSettings</c>) already carries working defaults -
+    /// the whole system task / system function catalogue, the standard annotation
+    /// words. A factory would let a host replace the object, and a host that
+    /// forgot one table would produce a server where <c>$display</c> is "an
+    /// unsupported system task" with no indication why. An action can only ADD,
+    /// which is the same rule <see cref="IMenuContribution"/> follows.
+    /// </para>
+    /// <para>
+    /// <b>Called once per project, before the first parse.</b> The tables are
+    /// read while parsing, so the write must happen before that - and it does,
+    /// because this runs inside the settings getter, before the instance is
+    /// published.
+    /// </para>
+    /// <para>
+    /// <b>Overriding a standard entry is allowed.</b> A host with its own
+    /// simulator may want <c>$display</c> to mean something extra; it may replace
+    /// the entry. Keep the standard behaviour by adding new keys only.
+    /// </para>
+    /// </remarks>
+    public Action<
+        SystemVerilogCore.Verilog.VerilogProjectSettings,
+        SystemVerilogCore.Data.ProjectSettingsContext>? ConfigureProjectSettings { get; set; }
+
+    /// <summary>
     /// Writes one log line to <see cref="Log"/>, or to stderr when no sink was
     /// configured.
     /// </summary>

@@ -255,13 +255,15 @@ public sealed partial class LspHandler
         {
             try
             {
-                int parsed = _core.WalkAllHierarchiesToLeaves(
-                    new System.Collections.Generic.List<InMemoryProject>(_core.Projects),
-                    memFile,
-                    System.Threading.CancellationToken.None);
+                // Through the same entry point a host's contributed row uses, so
+                // the standard row and a wrapper's row run ONE walk (see
+                // AnalyzeHierarchyFor).
+                InMemorySystemVerilogCore.HierarchyAnalysisReport report =
+                    AnalyzeHierarchyFor(memFile, null, parseAllItems: false);
 
                 SystemVerilogCore.Global.AppendLog(
-                    "simulation setup: parsed " + parsed + " instance(s) to the leaves for " + memFile.Id,
+                    "simulation setup: parsed " + report.ParsedInstanceCount
+                        + " instance(s) to the leaves for " + memFile.Id,
                     SystemVerilogCore.LogColor.Debug);
             }
             catch (Exception ex)
@@ -463,13 +465,11 @@ public sealed partial class LspHandler
         InMemoryFile? file = context.File as InMemoryFile;
         try
         {
-            int parsed = _core.WalkAllHierarchiesToLeaves(
-                new System.Collections.Generic.List<InMemoryProject>(_core.Projects),
-                file,
-                System.Threading.CancellationToken.None,
-                parseAllItems: true);
+            InMemorySystemVerilogCore.HierarchyAnalysisReport report =
+                AnalyzeHierarchyFor(file, null, parseAllItems: true);
 
-            return "Parsed " + parsed + " instance(s) to the leaves, ignoring re-parse requests."
+            return "Parsed " + report.ParsedInstanceCount
+                + " instance(s) to the leaves, ignoring re-parse requests."
                 + System.Environment.NewLine
                 + "Every item in the hierarchy now describes the current text.";
         }
@@ -477,6 +477,83 @@ public sealed partial class LspHandler
         {
             return "Parse All Items failed: " + ex.Message;
         }
+    }
+
+    /// <summary>
+    /// Runs the whole-design walk for a host, and reports what it did.
+    /// </summary>
+    /// <param name="file">The file to walk first, or null for every project.</param>
+    /// <param name="request">
+    /// The host's request when it came from <see cref="LspServerOptions.HierarchyAnalysis"/>,
+    /// or null for the built-in rows.
+    /// </param>
+    /// <param name="parseAllItems">Ignores the per-item re-parse flags.</param>
+    /// <remarks>
+    /// <para>
+    /// <b>One walk, three callers.</b> The standard Simulation Setup row, the
+    /// Parse All Items row and a host's contributed row all come through here, so
+    /// "the host's menu scanned the design a second time" cannot happen by
+    /// accident: the host has no other way to reach the walk (its types are
+    /// internal), and this method delegates to the one core entry point.
+    /// </para>
+    /// <para>
+    /// <b>A second call on an unchanged design is nearly free.</b> The walk
+    /// skips files whose instance tree is already current, which is what the
+    /// <c>VisitedFileCount</c> in the result reports: 0 means "nothing had to be
+    /// re-walked". No extra de-duplication is layered on top, because that
+    /// saving already exists and a second mechanism would only hide it.
+    /// </para>
+    /// </remarks>
+    /// <summary>
+    /// How long a whole-design analysis waits for the workspace preparation.
+    /// </summary>
+    /// <remarks>
+    /// <b>Long enough to cover a normal startup, short enough that a menu row
+    /// still answers.</b> Past this the result is reported as incomplete, which is
+    /// actionable; blocking longer is not (the user is staring at a menu).
+    /// </remarks>
+    private static readonly TimeSpan AnalysisReadinessTimeout = TimeSpan.FromSeconds(20);
+
+    private InMemorySystemVerilogCore.HierarchyAnalysisReport AnalyzeHierarchyFor(
+        InMemoryFile? file,
+        SystemVerilogCore.Data.HierarchyAnalysisRequest? request,
+        bool parseAllItems)
+    {
+        // <b>The analysis waits for the workspace to settle, briefly.</b> It is
+        // the one caller that needs the WHOLE design (a partial compile list is a
+        // wrong answer, not a slow one). The wait is bounded: on a huge checkout,
+        // or when an edit keeps the workspace changing, it gives up and reports
+        // the result as incomplete rather than blocking the menu forever.
+        bool settled = WaitForWorkspaceReady(
+            AnalysisReadinessTimeout, System.Threading.CancellationToken.None);
+
+        InMemorySystemVerilogCore.HierarchyAnalysisReport report = _core.AnalyzeHierarchy(
+            new System.Collections.Generic.List<InMemoryProject>(_core.Projects),
+            file,
+            System.Threading.CancellationToken.None,
+            parseAllItems);
+
+        if (!settled)
+        {
+            // Reported, not hidden: the host must be able to tell the user that
+            // the list it just produced may be short.
+            SystemVerilogCore.Global.AppendLog(
+                "hierarchy analysis: the workspace was still being prepared, so the result may be incomplete",
+                SystemVerilogCore.LogColor.Warning);
+            report.WasCancelled = true;
+        }
+
+        if (request != null)
+        {
+            SystemVerilogCore.Global.AppendLog(
+                "hierarchy analysis: " + report.ParsedInstanceCount + " instance(s), "
+                    + report.VisitedFileCount + " file(s) visited"
+                    + (report.UnresolvedNames.Count == 0
+                        ? ", nothing unresolved"
+                        : ", " + report.UnresolvedNames.Count + " unresolved"),
+                SystemVerilogCore.LogColor.Debug);
+        }
+        return report;
     }
 
     /// <summary>
@@ -517,6 +594,36 @@ public sealed partial class LspHandler
         string? value = element.GetString();
         return string.IsNullOrEmpty(value) ? null : value;
     }
+}
+
+/// <summary>The body of the <c>rtl/workspaceState</c> notification.</summary>
+/// <remarks>
+/// A vendor notification, like <c>rtl/log</c>: the client may ignore it, and the
+/// tree still fills in because every transition that changes what the tree shows
+/// also pushes <c>rtl/hierarchyInvalidated</c>. What it adds is the REASON - a
+/// client that wants to say "still indexing 1200 files" can, instead of showing
+/// an empty tree with no explanation.
+/// </remarks>
+public sealed class WorkspaceStateNotification
+{
+    /// <summary>
+    /// <c>notStarted</c> / <c>scanning</c> / <c>indexing</c> / <c>parsing</c> /
+    /// <c>ready</c> / <c>failed</c>.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonPropertyName("state")]
+    public string State { get; set; } = "notStarted";
+
+    /// <summary>How many source files the scan registered.</summary>
+    [System.Text.Json.Serialization.JsonPropertyName("files")]
+    public int Files { get; set; }
+
+    /// <summary>How many of them have an index parse (names known).</summary>
+    [System.Text.Json.Serialization.JsonPropertyName("indexed")]
+    public int Indexed { get; set; }
+
+    /// <summary>How many of them have a full parse (bodies known).</summary>
+    [System.Text.Json.Serialization.JsonPropertyName("parsed")]
+    public int Parsed { get; set; }
 }
 
 /// <summary>Result of <c>rtl/hierarchyMenu</c>.</summary>

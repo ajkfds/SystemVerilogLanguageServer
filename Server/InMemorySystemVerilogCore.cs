@@ -30,6 +30,29 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     private readonly ConcurrentDictionary<string, InMemoryProject> _projects = new();
 
     /// <summary>
+    /// Called with each project's parser settings right after they are created,
+    /// or null when the host configures nothing.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the core holds it rather than the handler.</b> The settings object
+    /// is created by the PROJECT (lazily, inside its
+    /// <c>IVerilogProject.Settings</c> getter), and a project can be created from
+    /// several places - the workspace scan, a hierarchy request, a document open.
+    /// Installing the hook on the core is what makes every one of them see it,
+    /// instead of only the path that happened to run first.
+    /// </para>
+    /// <para>
+    /// <b>It runs before the settings are published</b>, so the tables it writes
+    /// are in place before the first parse reads them. See
+    /// <see cref="InMemoryProject.ParserSettings"/>.
+    /// </para>
+    /// </remarks>
+    internal Action<
+        SystemVerilogCore.Verilog.VerilogProjectSettings,
+        SystemVerilogCore.Data.ProjectSettingsContext>? ConfigureProjectSettings { get; set; }
+
+    /// <summary>
     /// Set by the LSP host so a data-layer change can be pushed to the client
     /// (as <c>rtl/hierarchyInvalidated</c>). Null in tests / headless runs,
     /// where the callback is simply not invoked.
@@ -989,6 +1012,101 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     }
 
     /// <summary>
+    /// Runs the whole-design walk and reports what it did, for a host that needs
+    /// the analysis (not just the side effects) to decide what to do next.
+    /// </summary>
+    /// <param name="projects">The projects to walk.</param>
+    /// <param name="first">The file the user asked about, walked first; may be null.</param>
+    /// <param name="cancellationToken">Stops the walk.</param>
+    /// <param name="parseAllItems">
+    /// Ignores the per-item re-parse flags, i.e. re-parses everything.
+    /// </param>
+    /// <remarks>
+    /// <b>This is the same walk the Simulation Setup row runs</b> - it delegates
+    /// to <see cref="WalkAllHierarchiesToLeaves"/> rather than reimplementing it,
+    /// which is what keeps a host's own row from scanning the design a second
+    /// time. Cancellation is reported rather than thrown: the caller asked for a
+    /// report, and a partial design with <c>WasCancelled</c> set is a more useful
+    /// answer than an exception when the user is waiting for a file list.
+    /// </remarks>
+    internal HierarchyAnalysisReport AnalyzeHierarchy(
+        IReadOnlyList<InMemoryProject> projects,
+        InMemoryFile? first,
+        System.Threading.CancellationToken cancellationToken,
+        bool parseAllItems = false)
+    {
+        HierarchyAnalysisReport report = new();
+        try
+        {
+            report.ParsedInstanceCount = WalkAllHierarchiesToLeaves(
+                projects, first, cancellationToken, parseAllItems);
+            report.VisitedFileCount = LastWalkFileCount;
+            report.UnresolvedNames = CollectUnresolvedNames(projects);
+        }
+        catch (OperationCanceledException)
+        {
+            // A partial design is still worth reporting: the caller decides
+            // whether to use it (see the remarks).
+            report.VisitedFileCount = LastWalkFileCount;
+            report.WasCancelled = true;
+            report.UnresolvedNames = CollectUnresolvedNames(projects);
+        }
+        return report;
+    }
+
+    /// <summary>
+    /// What <see cref="AnalyzeHierarchy"/> reports: counts plus the names that
+    /// are still unresolved.
+    /// </summary>
+    internal sealed class HierarchyAnalysisReport
+    {
+        public int ParsedInstanceCount;
+        public int VisitedFileCount;
+        public bool WasCancelled;
+        public bool WasTruncated;
+        public IReadOnlyList<string> UnresolvedNames = Array.Empty<string>();
+    }
+
+    /// <summary>
+    /// Every unresolved name the projects still report, as
+    /// <c>RelativePath:Name</c>.
+    /// </summary>
+    /// <remarks>
+    /// Read through <c>PeekParsedDocument</c>: asking for the parse result builds
+    /// the file, and this runs AFTER the walk, so it must not start parses of its
+    /// own (the same rule <see cref="ReparseUnresolved"/> follows).
+    /// </remarks>
+    private static IReadOnlyList<string> CollectUnresolvedNames(
+        IReadOnlyList<InMemoryProject> projects)
+    {
+        List<string> names = new();
+        foreach (InMemoryProject project in projects)
+        {
+            foreach (InMemoryFile file in project.FilesInternal)
+            {
+                SystemVerilogCore.Verilog.ParsedDocument? parsed = file.PeekParsedDocument;
+                if (parsed == null || parsed.UnfoundModules.Count == 0) continue;
+
+                string path;
+                try
+                {
+                    path = ((SystemVerilogCore.Documents.IVerilogSourceFile)file).FileRelativePath;
+                }
+                catch
+                {
+                    path = file.Id;
+                }
+                foreach (string name in parsed.UnfoundModules)
+                {
+                    string entry = path + ":" + name;
+                    if (!names.Contains(entry)) names.Add(entry);
+                }
+            }
+        }
+        return names;
+    }
+
+    /// <summary>
     /// How many files the last whole-design walk actually visited, for the tests
     /// that pin the re-parse-request saving.
     /// </summary>
@@ -1031,24 +1149,56 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     private static void ReparseUnresolved(
         IReadOnlyList<InMemoryProject> projects, System.Threading.CancellationToken cancellationToken)
     {
-        foreach (InMemoryProject project in projects)
+        // <b>Iterated to a fixpoint.</b> One pass is not always enough: a file
+        // that reported an unresolved name can itself be the dependency another
+        // file was waiting for, so re-parsing it can make a THIRD file resolve -
+        // and that third file only reports the new state after its own re-parse.
+        // Measured on a chain parsed in reverse order, one pass left the head of
+        // the chain still reporting its dependency.
+        //
+        // The cap is what keeps this from becoming an unbounded loop on a design
+        // that genuinely references a missing module: such a file never stops
+        // reporting it, so the loop stops when a pass changes nothing (which is
+        // the normal exit) or after MaxUnresolvedPasses.
+        for (int pass = 0; pass < MaxUnresolvedPasses; pass++)
         {
-            foreach (InMemoryFile file in project.FilesInternal)
+            int reparseCount = 0;
+            foreach (InMemoryProject project in projects)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                foreach (InMemoryFile file in project.FilesInternal)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
 
-                // Read the field, not the getter: asking for the parse result
-                // builds the file, and this pass must not start parses of its own.
-                SystemVerilogCore.Verilog.ParsedDocument? parsed = file.PeekParsedDocument;
-                if (parsed == null) continue;
-                if (parsed.UnfoundModules.Count == 0) continue;
+                    // Read the field, not the getter: asking for the parse result
+                    // builds the file, and this pass must not start parses of its own.
+                    SystemVerilogCore.Verilog.ParsedDocument? parsed = file.PeekParsedDocument;
+                    if (parsed == null) continue;
+                    if (parsed.UnfoundModules.Count == 0) continue;
 
-                // A full parse of the current text: this is what replaces the
-                // parse result (and with it the stale unfound list).
-                file.Rebuild();
+                    // A full parse of the current text: this is what replaces the
+                    // parse result (and with it the stale unfound list).
+                    file.Rebuild();
+                    reparseCount++;
+                }
             }
+
+            // Nothing changed, so another pass would change nothing either.
+            if (reparseCount == 0) return;
         }
     }
+
+    /// <summary>
+    /// How many times <see cref="ReparseUnresolved"/> may re-parse before giving
+    /// up.
+    /// </summary>
+    /// <remarks>
+    /// <b>Small on purpose.</b> A design's dependency chain is normally resolved
+    /// in two passes (the first records what it could not find, the second - after
+    /// every file is registered - finds it). Anything that survives four passes is
+    /// a name that really is missing, and re-parsing it again would only burn
+    /// time. The iteration stops early when a pass re-parses nothing.
+    /// </remarks>
+    private const int MaxUnresolvedPasses = 4;
 
     /// <summary>
     /// Walks one file's hierarchy down to the leaves.
@@ -1308,18 +1458,39 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
         {
             if (parserSettings != null) return parserSettings;
 
-            parserSettings = new SystemVerilogCore.Verilog.VerilogProjectSettings
-            {
-                // The id is the settings' section key in .setup.yaml, so it must be
-                // the same for every workspace: a file written for one checkout has
-                // to load in the next. It is NOT the project name (that is a folder
-                // name, which differs per checkout).
-                ID = "Verilog",
-                // The rule scan resolves .rule.yaml paths against the workspace
-                // root and keys them by project-relative path.
-                RootPathProvider = () => WorkspaceRoots.Count == 0 ? null : WorkspaceRoots[0],
-                RelativePathProvider = path => GetProjectRelativePath(path) ?? path,
-            };
+            SystemVerilogCore.Verilog.VerilogProjectSettings created =
+                new SystemVerilogCore.Verilog.VerilogProjectSettings
+                {
+                    // The id is the settings' section key in .setup.yaml, so it must be
+                    // the same for every workspace: a file written for one checkout has
+                    // to load in the next. It is NOT the project name (that is a folder
+                    // name, which differs per checkout).
+                    ID = "Verilog",
+                    // The rule scan resolves .rule.yaml paths against the workspace
+                    // root and keys them by project-relative path.
+                    RootPathProvider = () => WorkspaceRoots.Count == 0 ? null : WorkspaceRoots[0],
+                    RelativePathProvider = path => GetProjectRelativePath(path) ?? path,
+                };
+
+            // <b>The host's hook runs BEFORE the object is published.</b> The
+            // tables it writes (system task parsers, annotation delimiters) are
+            // read while parsing, so writing them afterwards would race the first
+            // parse - and the settings getter is the one place that runs once per
+            // project, before anything has parsed with it.
+            //
+            // A throwing hook must not take the project down: a settings mistake
+            // in a wrapper would otherwise leave the whole workspace unparseable,
+            // with the reason only in the log.
+            _owner?.ConfigureProjectSettings?.Invoke(
+                created,
+                new SystemVerilogCore.Data.ProjectSettingsContext
+                {
+                    ProjectId = Id,
+                    ProjectName = ProjectKey,
+                    WorkspaceRoots = new List<string>(WorkspaceRoots),
+                });
+
+            parserSettings = created;
             return parserSettings;
         }
     }

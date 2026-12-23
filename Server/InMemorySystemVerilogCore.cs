@@ -861,9 +861,24 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     private void WalkBelow(
         InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token,
         bool yieldToForeground = true,
-        HashSet<string>? ancestors = null)
+        HashSet<string>? ancestors = null,
+        int depth = 0)
     {
         token.ThrowIfCancellationRequested();
+
+        // <b>The depth cap.</b> The cycle guard below only stops a node reached
+        // again ALONG THE SAME PATH; a chain whose identity changes at every
+        // level (a parameterised recursion, `rec #(.N(N-1))`) is legitimately
+        // infinite in depth, and without a bound the walk would descend until the
+        // stack ran out. Cutting here is reported
+        // (<see cref="LastWalkTruncated"/>), because the result then describes
+        // only the levels above the cut - a host that writes a file list from it
+        // must not treat that list as complete.
+        if (depth >= MaxWalkDepth)
+        {
+            LastWalkTruncated = true;
+            return;
+        }
 
         // The path-based cycle guard (see the remarks). Added before the parse so
         // a node that recurses into itself does not even parse twice, and removed
@@ -873,13 +888,47 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         if (!ancestors.Add(identity)) return;
         try
         {
-            WalkBelowCore(file, node, token, yieldToForeground, ancestors);
+            WalkBelowCore(file, node, token, yieldToForeground, ancestors, depth);
         }
         finally
         {
             ancestors.Remove(identity);
         }
     }
+
+    /// <summary>
+    /// How deep <see cref="WalkBelow"/> descends before it gives up.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>A backstop, not a design limit.</b> The cycle guard stops a node
+    /// reached again on the current path; this stops a chain whose identity
+    /// differs at every level, which is a legitimate construct (a parameterised
+    /// recursion) but unbounded in depth. Without it the walk recurses until the
+    /// stack overflows and takes the process with it.
+    /// </para>
+    /// <para>
+    /// <b>Large on purpose.</b> A real design nests a handful of levels; 512 is
+    /// far past anything a simulator would elaborate, so hitting it means the
+    /// design (or the parse) is pathological - and in that case the walk reports
+    /// <see cref="LastWalkTruncated"/> rather than pretending it finished.
+    /// </para>
+    /// </remarks>
+    internal const int MaxWalkDepth = 512;
+
+    /// <summary>
+    /// True when the most recent whole-design walk stopped at
+    /// <see cref="MaxWalkDepth"/>, so its result describes only the levels above
+    /// the cut.
+    /// </summary>
+    /// <remarks>
+    /// <b>Why a field and not an exception.</b> A truncated walk is a usable
+    /// partial answer (the user still gets the levels that were reached), so
+    /// aborting the analysis would throw that away. The fact is published next to
+    /// the counts instead, and
+    /// <c>HierarchyAnalysisResult.WasTruncated</c> carries it to the host.
+    /// </remarks>
+    internal bool LastWalkTruncated { get; private set; }
 
     /// <summary>
     /// The identity a walk uses to recognise "this node again" on the current
@@ -902,7 +951,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// </summary>
     private void WalkBelowCore(
         InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token,
-        bool yieldToForeground, HashSet<string> ancestors)
+        bool yieldToForeground, HashSet<string> ancestors, int depth)
     {
         // Before the expensive part (the instance parse inside the builder).
         // A client request that is waiting for the tree semaphore gets it first,
@@ -936,7 +985,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             {
                 continue;
             }
-            WalkBelow(file, child, token, yieldToForeground, ancestors);
+            WalkBelow(file, child, token, yieldToForeground, ancestors, depth + 1);
         }
     }
 
@@ -987,6 +1036,9 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
 
         int parsed = 0;
         LastWalkFileCount = 0;
+        // Cleared per walk: the flag describes THIS pass, and a previous pass
+        // that hit the cap must not make a complete one look truncated.
+        LastWalkTruncated = false;
 
         // The clicked file first (see the remarks), then every other file of
         // every project. The instance tree of one file can reach another
@@ -1050,6 +1102,25 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             report.VisitedFileCount = LastWalkFileCount;
             report.WasCancelled = true;
             report.UnresolvedNames = CollectUnresolvedNames(projects);
+        }
+
+        // <b>The walk reports whether it was CUT SHORT, and that is a separate
+        // fact from "was it cancelled".</b> `WasTruncated` used to be declared
+        // and never assigned, so a walk stopped by its depth cap looked exactly
+        // like a complete one - and a host that writes a file list from the
+        // result would write a short list without knowing.
+        //
+        // The depth cap is a per-walk budget rather than an exception (a
+        // pathologically deep chain must not abort the whole analysis), so the
+        // fact has to travel out of the walk itself. It is counted here.
+        report.WasTruncated = LastWalkTruncated;
+
+        if (report.WasTruncated)
+        {
+            SystemVerilogCore.Global.AppendLog(
+                "hierarchy analysis: the walk hit its depth cap, so the result describes"
+                    + " only the levels above it",
+                SystemVerilogCore.LogColor.Warning);
         }
         return report;
     }
@@ -1946,11 +2017,22 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
             // VerilogItem), so the hierarchy, the include factory and the
             // parser's item-tree contract all walk the same structure.
             PlaceInItemTree(file, relativePath);
-
-            // The text changed: the per-instance parse results this file produced
-            // are stale. Drop them so an expand re-parses the current source.
-            file.ClearInstanceParsedDocuments();
         }
+
+        // <b>This does NOT drop the instance parse cache any more.</b> It used
+        // to, which made the invalidation as coarse as possible: this method runs
+        // for EVERY file on every rescan (RebuildItemTree), so a single watched-
+        // file notification threw away the whole project's parameter-overridden
+        // parses - including the ones whose text had not changed. That is the
+        // opposite of "invalidate accurately", and it also meant the cache could
+        // never be observed as surviving an unrelated change.
+        //
+        // What actually expires an entry is its generation stamp: a file's text
+        // change and a file entering / leaving the project both bump the
+        // project's TextChangeGeneration, and GetInstancedParsedDocument drops
+        // anything older than that (see InstanceParseEntry). So the cache is
+        // invalidated by the change itself, exactly once, for everything the
+        // change can affect - and untouched otherwise.
     }
 
     /// <summary>
@@ -2336,8 +2418,31 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// hierarchy / menu requests read from the message loop.
     /// </para>
     /// </summary>
-    private readonly Dictionary<string, SystemVerilogCore.Parsing.IParsedDocument>
+    private readonly Dictionary<string, InstanceParseEntry>
         instanceParsedDocuments = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// One cached parameter-overridden parse, stamped with the project
+    /// generation it was produced at.
+    /// </summary>
+    /// <remarks>
+    /// <b>The generation is what makes the entry expire.</b> The key is
+    /// (project, path, module, overrides) and deliberately contains no text, so
+    /// on its own it cannot tell that a DEPENDENCY changed: an instance parse of
+    /// module <c>M</c> resolves packages, includes and other modules through the
+    /// project's name spaces, and an edit to any file of the project can change
+    /// what those resolve to. Comparing the source's own text (which
+    /// <c>IsInstanceParseFresh</c> does) only covers the declaring file, so
+    /// without this stamp a dependency change left the old tree in place -
+    /// exactly the "adding a file did not change the hierarchy" report.
+    /// </remarks>
+    private sealed class InstanceParseEntry
+    {
+        public required SystemVerilogCore.Parsing.IParsedDocument Document;
+
+        /// <summary>The project's <c>TextChangeGeneration</c> when this was parsed.</summary>
+        public required long Generation;
+    }
 
     public void RegisterInstanceParsedDocument(
         string instanceKey, SystemVerilogCore.Parsing.IParsedDocument parsedDocument)
@@ -2345,12 +2450,30 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         if (string.IsNullOrEmpty(instanceKey) || parsedDocument == null) return;
         lock (instanceParsedDocuments)
         {
-            instanceParsedDocuments[instanceKey] = parsedDocument;
+            instanceParsedDocuments[instanceKey] = new InstanceParseEntry
+            {
+                Document = parsedDocument,
+                Generation = ResolutionGeneration,
+            };
         }
         // Only a real parse reaches here (a cache hit returns before it), so
         // this is the count of instance parses that actually ran. For tests.
         System.Threading.Interlocked.Increment(ref _instanceParseCount);
     }
+
+    /// <summary>
+    /// The project generation an instance parse has to match to be reusable, or
+    /// -1 when the file is not attached to a project (an untitled buffer).
+    /// </summary>
+    /// <remarks>
+    /// The SAME generation that expires the walk's "this tree is current"
+    /// markers, because both answer the same question: "has anything in this
+    /// name space changed since?". The project is the unit for the reason
+    /// documented on <c>InMemoryProject._textChangeGeneration</c> - it is the
+    /// name-space boundary, so it is exactly the scope inside which a change can
+    /// alter a resolution.
+    /// </remarks>
+    private long ResolutionGeneration => ProjectOwner?.TextChangeGeneration ?? -1;
 
     /// <summary>How many instance parses this file actually ran (for tests).</summary>
     internal int InstanceParseCount => System.Threading.Volatile.Read(ref _instanceParseCount);
@@ -2361,6 +2484,43 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         lock (instanceParsedDocuments)
         {
             instanceParsedDocuments.Clear();
+        }
+    }
+
+    /// <summary>
+    /// How many parameter-overridden parse results this file can still SERVE
+    /// (for tests).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Live entries, not rows.</b> Expiry is lazy - an entry from an older
+    /// project generation is dropped when it is next READ (see
+    /// <c>GetInstancedParsedDocument</c>) - so counting the table's rows would
+    /// report a stale entry as if it were still usable. This counts what a
+    /// reader would actually get.
+    /// </para>
+    /// <para>
+    /// <b>Why a count and not a key lookup.</b> Rebuilding the key in a test
+    /// would mean reproducing the override expressions exactly (the key embeds
+    /// their constant value string), and getting that subtly wrong asserts
+    /// against an entry nobody registers. The count answers the same question
+    /// without duplicating the key format.
+    /// </para>
+    /// </remarks>
+    internal int LiveInstanceParsedDocumentCountForTest
+    {
+        get
+        {
+            long generation = ResolutionGeneration;
+            lock (instanceParsedDocuments)
+            {
+                int live = 0;
+                foreach (InstanceParseEntry entry in instanceParsedDocuments.Values)
+                {
+                    if (entry.Generation == generation) live++;
+                }
+                return live;
+            }
         }
     }
 
@@ -2377,9 +2537,29 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         SystemVerilogCore.Documents.IVerilogSourceFile.GetInstancedParsedDocument(string instanceKey)
     {
         if (string.IsNullOrEmpty(instanceKey)) return null;
+        long generation = ResolutionGeneration;
         lock (instanceParsedDocuments)
         {
-            return instanceParsedDocuments.TryGetValue(instanceKey, out var parsed) ? parsed : null;
+            if (!instanceParsedDocuments.TryGetValue(instanceKey, out InstanceParseEntry? entry))
+            {
+                return null;
+            }
+
+            // <b>An entry from an older generation is a MISS, not a stale hit.</b>
+            // The key cannot see a dependency change (it holds no text), so this
+            // is the only thing that expires an instance parse when ANOTHER file
+            // of the project changed. Returning it would keep serving the
+            // hierarchy that was built before the dependency arrived - the
+            // reported "adding a file did not change the tree".
+            //
+            // Dropped rather than merely skipped: leaving it would make the table
+            // grow with entries no reader can ever use.
+            if (entry.Generation != generation)
+            {
+                instanceParsedDocuments.Remove(instanceKey);
+                return null;
+            }
+            return entry.Document;
         }
     }
 
@@ -2969,7 +3149,12 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             _byName.Clear();
             _buildingBlocks.Clear();
             _members.Clear();
-            lock (_diagnosticsLock) { _diagnostics.Clear(); }
+            // <b>Do NOT clear the diagnostics here.</b> This runs BEFORE the new
+            // parse result is built, so clearing would publish "no problems" for
+            // the whole duration of a re-parse - and a reader on another thread
+            // (publishDiagnostics, the Messages pane) would take that as "the file
+            // is clean" while it still has errors. The list is replaced atomically
+            // by SetDiagnostics below, which is the only place that may empty it.
             _parsedDocument = parsed;
             _document = null;
             _built = true;
@@ -3041,7 +3226,14 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             _byName.Clear();
             _buildingBlocks.Clear();
             _members.Clear();
-            lock (_diagnosticsLock) { _diagnostics.Clear(); }
+            // <b>The diagnostics are NOT cleared.</b> This runs on every keystroke,
+            // and the re-parse follows in the same call. Clearing here published an
+            // empty list for the duration of that re-parse, so anything reading it
+            // concurrently (publishDiagnostics from another thread, the Messages
+            // pane) saw "no problems" while the previous parse's errors were still
+            // the best knowledge available. They are replaced atomically when the
+            // new parse lands (SetDiagnostics), and until then the previous list is
+            // the honest answer: it describes the text one keystroke ago.
             _document = null;
             _built = false;
             _indexOnly = false;
@@ -3226,11 +3418,16 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             // Deliberately NOT clearing _parsedDocument: the old result stays
             // readable until BuildSymbols assigns the new one, so no reader can
             // observe "this file has no parse result".
+            //
+            // The same reasoning applies to the DIAGNOSTICS, and for a stronger
+            // reason: they are read from other threads (publishDiagnostics, the
+            // Messages pane, the client's Problems list), and an emptied list is
+            // indistinguishable from "this file is clean". The previous list stays
+            // until SetDiagnostics replaces it with the new parse's.
             _allElements.Clear();
             _byName.Clear();
             _buildingBlocks.Clear();
             _members.Clear();
-            lock (_diagnosticsLock) { _diagnostics.Clear(); }
             _document = null;
             _built = false;
             _indexOnly = false;
@@ -4058,7 +4255,12 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         if (parsed != null)
         {
             instanceParseVersion.AddOrUpdate(
-                instance, new InstanceParseStamp { Version = source.DocumentVersion });
+                instance,
+                new InstanceParseStamp
+                {
+                    Version = source.DocumentVersion,
+                    Generation = source.ResolutionGeneration,
+                });
         }
         else
         {
@@ -4089,24 +4291,42 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         SystemVerilogCore.Data.VerilogInstanceItem instance, InMemoryFile source)
     {
         if (instance.ParsedResult == null) return false;
-        return instanceParseVersion.TryGetValue(instance, out InstanceParseStamp? stamp)
-            && stamp.Version == source.DocumentVersion;
+        if (!instanceParseVersion.TryGetValue(instance, out InstanceParseStamp? stamp)) return false;
+
+        // <b>Two stamps, because two things can make the node stale.</b>
+        // The version covers the DECLARING file's own text. It cannot cover a
+        // change to a DEPENDENCY: an instance parse resolves packages, includes
+        // and further modules through the project's name spaces, so a file
+        // arriving / changing / leaving the project can change what this
+        // instance expands to while this file's text and version stay put. The
+        // generation is what notices that, and it is the same value that expires
+        // the instance cache (see ResolutionGeneration).
+        return stamp.Version == source.DocumentVersion
+            && stamp.Generation == source.ResolutionGeneration;
     }
 
     /// <summary>
-    /// The source version each instance node was parsed from. Held weakly so a
-    /// node dropped by a tree update does not stay alive here.
+    /// The source version and project generation each instance node was parsed
+    /// from. Held weakly so a node dropped by a tree update does not stay alive
+    /// here.
     /// </summary>
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<
         SystemVerilogCore.Data.VerilogInstanceItem, InstanceParseStamp> instanceParseVersion = new();
 
     /// <summary>
-    /// The source version an instance node was parsed from. A class because a
+    /// What an instance node's cached parse was produced from. A class because a
     /// weak table's value cannot be a bare value type.
     /// </summary>
     private sealed class InstanceParseStamp
     {
+        /// <summary>The declaring file's document version.</summary>
         public ulong Version;
+
+        /// <summary>
+        /// The project generation at the time, so a change to any file of the
+        /// project (which the version cannot see) expires this node too.
+        /// </summary>
+        public long Generation;
     }
 
     /// <summary>
@@ -5152,7 +5372,9 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             _byName.Clear();
             _buildingBlocks.Clear();
             _members.Clear();
-            lock (_diagnosticsLock) { _diagnostics.Clear(); }
+            // Same rule as the other re-parse paths: the diagnostics are REPLACED
+            // by SetDiagnostics below, never emptied first, so a concurrent reader
+            // cannot mistake "mid-re-parse" for "this file has no problems".
             _parsedDocument = parsed;
             _document = null;
             _built = true;

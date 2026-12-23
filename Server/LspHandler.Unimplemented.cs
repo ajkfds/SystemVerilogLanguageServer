@@ -600,7 +600,7 @@ public sealed partial class LspHandler
             project.ReloadSetupFile();
         }
 
-        foreach (string uri in _openUris.ToArray())
+        foreach (string uri in OpenUrisSnapshot())
         {
             InMemoryProject project = GetOrCreateProjectForUri(uri);
             if (project.FindFile(uri) is not InMemoryFile file) continue;

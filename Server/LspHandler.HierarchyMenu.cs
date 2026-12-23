@@ -527,11 +527,39 @@ public sealed partial class LspHandler
         bool settled = WaitForWorkspaceReady(
             AnalysisReadinessTimeout, System.Threading.CancellationToken.None);
 
-        InMemorySystemVerilogCore.HierarchyAnalysisReport report = _core.AnalyzeHierarchy(
-            new System.Collections.Generic.List<InMemoryProject>(_core.Projects),
-            file,
-            System.Threading.CancellationToken.None,
-            parseAllItems);
+        // <b>An exception does not abort the collection; it is logged and the
+        // partial design is reported.</b> Every caller of this method is a menu
+        // row the user is waiting on, and the files parsed before the failure are
+        // still a usable (if incomplete) answer. The failure is recorded as
+        // incompleteness so a host cannot mistake it for a finished analysis -
+        // that is the whole point of reporting these flags at all.
+        InMemorySystemVerilogCore.HierarchyAnalysisReport report;
+        try
+        {
+            report = _core.AnalyzeHierarchy(
+                new System.Collections.Generic.List<InMemoryProject>(_core.Projects),
+                file,
+                System.Threading.CancellationToken.None,
+                parseAllItems);
+        }
+        catch (Exception ex)
+        {
+            SystemVerilogCore.Global.AppendLog(
+                "hierarchy analysis: the walk failed (" + ex.Message
+                    + "), so the result describes only what was collected before it",
+                SystemVerilogCore.LogColor.Error);
+
+            // A report that says "nothing was collected and it is incomplete" -
+            // never a silently empty success.
+            return new InMemorySystemVerilogCore.HierarchyAnalysisReport
+            {
+                ParsedInstanceCount = 0,
+                VisitedFileCount = _core.LastWalkFileCount,
+                WasCancelled = !settled,
+                WasTruncated = _core.LastWalkTruncated,
+                UnresolvedNames = Array.Empty<string>(),
+            };
+        }
 
         if (!settled)
         {
@@ -550,8 +578,14 @@ public sealed partial class LspHandler
                     + report.VisitedFileCount + " file(s) visited"
                     + (report.UnresolvedNames.Count == 0
                         ? ", nothing unresolved"
-                        : ", " + report.UnresolvedNames.Count + " unresolved"),
-                SystemVerilogCore.LogColor.Debug);
+                        : ", " + report.UnresolvedNames.Count + " unresolved")
+                    // Said out loud, because a host that writes a file list from
+                    // this result must be able to see that it is short.
+                    + (report.WasCancelled ? ", CANCELLED" : string.Empty)
+                    + (report.WasTruncated ? ", TRUNCATED at the depth cap" : string.Empty),
+                report.WasCancelled || report.WasTruncated
+                    ? SystemVerilogCore.LogColor.Warning
+                    : SystemVerilogCore.LogColor.Debug);
         }
         return report;
     }

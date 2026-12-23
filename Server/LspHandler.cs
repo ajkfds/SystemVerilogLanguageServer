@@ -141,7 +141,113 @@ public sealed partial class LspHandler
     /// workspace rescan so a file that is being edited is never dropped from
     /// the project just because it disappeared from disk temporarily.
     /// </summary>
+    /// <remarks>
+    /// <b>Always touched under <see cref="_openUrisLock"/>, together with the
+    /// project registration it decides.</b> See
+    /// <see cref="WithOpenUriRegistration"/> for why the two must be one
+    /// operation.
+    /// </remarks>
     private readonly HashSet<string> _openUris = new();
+
+    /// <summary>
+    /// Guards <see cref="_openUris"/> AND the project registration that the
+    /// open / not-open answer decides.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>The race this closes.</b> The scan runs on its own thread while the
+    /// client keeps sending <c>didOpen</c>, so this interleaving was possible:
+    /// </para>
+    /// <list type="number">
+    /// <item>the scan checks "is this URI open?" - no;</item>
+    /// <item><c>didOpen</c> registers the user's (possibly unsaved) buffer;</item>
+    /// <item>the scan registers the text it read from DISK over it.</item>
+    /// </list>
+    /// <para>
+    /// The buffer then held the on-disk text, and because a buffer is only
+    /// re-read from disk on <c>didClose</c>, the user's own text was gone - the
+    /// reported "editing while the server is still initialising loses the
+    /// edit". Re-checking just before the read (what this used to do) narrows
+    /// the window but does not close it: the check and the registration were
+    /// still two separate steps.
+    /// </para>
+    /// <para>
+    /// <b>The lock decides the order, so the buffer always wins.</b> Whoever
+    /// takes it first registers first; the other then sees the result. A
+    /// <c>didOpen</c> that arrives before the scan's critical section makes the
+    /// scan skip the file, and one that arrives after it overwrites the disk
+    /// text with the buffer. The disk text is never the last writer for an open
+    /// document.
+    /// </para>
+    /// <para>
+    /// Only the check + registration are inside the lock, never the file read:
+    /// holding it across I/O would serialise the whole scan behind one slow
+    /// disk.
+    /// </para>
+    /// </remarks>
+    private readonly object _openUrisLock = new();
+
+    /// <summary>
+    /// Runs <paramref name="register"/> with <paramref name="uri"/> marked open,
+    /// unless it is already open - in which case nothing runs.
+    /// </summary>
+    /// <returns>
+    /// True when <paramref name="register"/> ran; false when the URI was
+    /// already open and the caller must leave the buffer alone.
+    /// </returns>
+    /// <remarks>
+    /// The scan's "is it open?" and its registration are ONE critical section
+    /// here, which is what makes a concurrent <c>didOpen</c> unable to lose its
+    /// text. See <see cref="_openUrisLock"/>.
+    /// </remarks>
+    private bool RegisterUnlessOpen(string uri, Action register)
+    {
+        lock (_openUrisLock)
+        {
+            if (_openUris.Contains(uri)) return false;
+            register();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Marks <paramref name="uri"/> open and registers the client's buffer, as
+    /// one critical section against the workspace scan.
+    /// </summary>
+    /// <remarks>
+    /// The registration is a callback so the buffer text is applied INSIDE the
+    /// lock: adding the URI and then registering (two steps) would reopen the
+    /// window this exists to close.
+    /// </remarks>
+    private void WithOpenUriRegistration(string uri, Action register)
+    {
+        lock (_openUrisLock)
+        {
+            _openUris.Add(uri);
+            register();
+        }
+    }
+
+    /// <summary>Marks <paramref name="uri"/> closed. Safe against the scan.</summary>
+    private void RemoveOpenUri(string uri)
+    {
+        lock (_openUrisLock) { _openUris.Remove(uri); }
+    }
+
+    /// <summary>True when <paramref name="uri"/> is open (safe against the scan).</summary>
+    private bool IsOpenUri(string uri)
+    {
+        lock (_openUrisLock) { return _openUris.Contains(uri); }
+    }
+
+    /// <summary>
+    /// The open URIs as a snapshot, so a caller can iterate them while the
+    /// client keeps opening / closing documents.
+    /// </summary>
+    private string[] OpenUrisSnapshot()
+    {
+        lock (_openUrisLock) { return System.Linq.Enumerable.ToArray(_openUris); }
+    }
 
     public LspHandler(InMemorySystemVerilogCore core)
     {
@@ -1004,31 +1110,45 @@ public sealed partial class LspHandler
                 // An open document is authoritative: do not overwrite the
                 // buffered (possibly unsaved) text with the on-disk copy.
                 //
-                // <b>Re-checked right before reading, not only at enumeration.</b>
-                // The scan now runs in the background, so a `didOpen` can land
-                // between the directory listing and this read. Checking once at
-                // the top of the loop (what this used to do) left a window in
-                // which the disk copy replaced the buffer the user had just
-                // opened - and because the buffer is only re-read from disk on
-                // didClose, the user's own text was silently lost.
-                if (_openUris.Contains(uri)) continue;
-
+                // <b>The check and the registration are ONE critical section.</b>
+                // The scan runs in the background, so a `didOpen` can land between
+                // the directory listing and this read. Re-checking just before the
+                // read (what this used to do) still left two separate steps, so
+                // the buffer could be registered and then overwritten by the disk
+                // text - and because a buffer is only re-read from disk on
+                // didClose, the user's text was silently lost. Holding the same
+                // lock didOpen takes makes the two orders the only possibilities,
+                // and both keep the buffer (see _openUrisLock).
+                //
+                // The read itself stays OUTSIDE the lock: holding it across I/O
+                // would serialise the scan behind one slow file.
+                string text;
                 try
                 {
-                    string text = File.ReadAllText(file);
-                    bool isSystemVerilog = ext is ".sv" or ".svh";
-                    InMemoryFile registered =
-                        project.AddOrUpdateFileIfChanged(uri, file, text, isSystemVerilog);
-                    if (!registered.IsBuilt) changed.Add(registered);
+                    if (IsOpenUri(uri)) continue;
+                    text = File.ReadAllText(file);
                 }
                 catch (IOException)
                 {
                     // unreadable file: skip
+                    continue;
                 }
                 catch (UnauthorizedAccessException)
                 {
                     // unreadable file: skip
+                    continue;
                 }
+
+                bool isSystemVerilog = ext is ".sv" or ".svh";
+                InMemoryFile? registered = null;
+                // The lambda runs INSIDE the lock and re-checks "is it open?"
+                // there, so a didOpen that landed while the file was being read
+                // wins over the text just read.
+                RegisterUnlessOpen(uri, () =>
+                {
+                    registered = project.AddOrUpdateFileIfChanged(uri, file, text, isSystemVerilog);
+                });
+                if (registered != null && !registered.IsBuilt) changed.Add(registered);
             }
         }
 
@@ -1052,7 +1172,7 @@ public sealed partial class LspHandler
             if (f is not InMemoryFile file) continue;
             string? path = file.AbsolutePath;
             if (string.IsNullOrEmpty(path)) continue;      // never came from disk
-            if (_openUris.Contains(file.Id)) continue;     // open: keep the buffer
+            if (IsOpenUri(file.Id)) continue;              // open: keep the buffer
             if (!IsUnderProjectRoot(project, path)) continue;  // another workspace
             if (File.Exists(path)) continue;
 
@@ -1555,10 +1675,19 @@ public sealed partial class LspHandler
         // first, the scan either skips this file or the buffer below wins. Doing
         // it in the other order let the scan's on-disk copy replace the text the
         // user had just opened.
-        _openUris.Add(uri);
-        InMemoryFile file = project.AddOrUpdateFile(
-            uri, UriToAbsolutePath(uri), text, isSystemVerilog,
-            ReadDocumentVersion(textDocumentProp));
+        //
+        // <b>Both steps are now one critical section</b> (see _openUrisLock): the
+        // scan's "is it open?" and its registration take the same lock, so it is
+        // impossible for the disk text to be written after this buffer without
+        // the scan having seen the URI as open. This is what makes "edit while
+        // the workspace is still being prepared" keep the edit.
+        InMemoryFile file = null!;
+        WithOpenUriRegistration(uri, () =>
+        {
+            file = project.AddOrUpdateFile(
+                uri, UriToAbsolutePath(uri), text, isSystemVerilog,
+                ReadDocumentVersion(textDocumentProp));
+        });
         // When the client opened a single file without a workspace folder
         // (no rootUri / workspaceFolders in initialize), adopt the file's
         // directory as a workspace root. Otherwise the RTL hierarchy can only
@@ -1886,7 +2015,7 @@ public sealed partial class LspHandler
         if (!parameters.TryGetProperty("textDocument", out var td)) return;
         if (!td.TryGetProperty("uri", out var uriProp)) return;
         string uri = NormalizeUri(uriProp.GetString() ?? string.Empty);
-        _openUris.Remove(uri);
+        RemoveOpenUri(uri);
 
         InMemoryProject project = GetOrCreateProjectForUri(uri);
         string? absolutePath = UriToAbsolutePath(uri);

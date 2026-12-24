@@ -492,45 +492,67 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// </summary>
     /// <param name="root">The node whose subtree is walked.</param>
     /// <param name="cancelKey">
-    /// Which walks supersede which. A new walk cancels the walks registered
-    /// under the SAME key and leaves the others running. Defaults to the root
-    /// URI, i.e. "one walk per file".
+    /// Which walks supersede which. <b>Null (the click path) means "a newer
+    /// click supersedes the walk it replaced", whatever file that walk was
+    /// for.</b> A non-null key groups walks: a new one cancels only the walks
+    /// registered under the same key.
     /// </param>
     /// <remarks>
     /// <para>
-    /// <b>Why a key and not one global cancellation.</b> There used to be a
-    /// single CTS, so starting ANY walk cancelled the previous one. Two
-    /// UNRELATED subtrees then killed each other: measured, a walk of
-    /// <c>a0 -&gt; ... -&gt; a149</c> stopped part-way when a walk of
-    /// <c>b0 -&gt; ... -&gt; b149</c> started, and neither file's tree was
-    /// complete. Cancelling is only correct for the walks the new one actually
-    /// makes stale - the ones on the same subtree.
+    /// <b>A click abandons the walk it replaced.</b> The user is looking at ONE
+    /// node; the walk started for the node they clicked before is now work
+    /// nobody is waiting for, and letting it run competes with the new one for
+    /// the parse semaphore - which is what makes clicking along a tree feel
+    /// like it never finishes. So the default (null) cancels everything that is
+    /// still running before starting.
     /// </para>
     /// <para>
-    /// The default key is the root URI because that is the supersede unit a
-    /// click has: clicking around ONE tree should abandon the walk it replaced
-    /// (cheap clicking along a deep tree), while a walk started for a different
-    /// file has no reason to die.
+    /// <b>Why a key still exists.</b> There used to be a single global CTS with
+    /// no way out, so two UNRELATED walks killed each other in the cases where
+    /// that is wrong: a measured walk of <c>a0 -&gt; ... -&gt; a149</c> stopped
+    /// part-way when an unrelated <c>b0 -&gt; ... -&gt; b149</c> started. The key
+    /// is how a caller that genuinely wants both (the tests, a whole-design
+    /// pass) says so.
+    /// </para>
+    /// <para>
+    /// Note that a whole-design re-parse
+    /// (<see cref="WalkAllHierarchiesToLeaves"/>) does not go through here at
+    /// all: it runs synchronously to completion, so it is never cancelled
+    /// mid-way.
     /// </para>
     /// </remarks>
     internal void StartHierarchyWalk(HierarchyWalkRoot root, string? cancelKey = null)
     {
         if (!BackgroundHierarchyWalkEnabled) return;
 
-        string key = string.IsNullOrEmpty(cancelKey) ? root.Uri : cancelKey;
-
         System.Threading.CancellationTokenSource cancellation;
         lock (_hierarchyWalkLock)
         {
-            // Cancel only the walks under the same key (see the remarks).
-            if (_hierarchyWalkCancellations.TryGetValue(key, out var previous))
+            if (string.IsNullOrEmpty(cancelKey))
             {
+                // A click: abandon whatever is still running. The user is
+                // waiting for the node they just clicked, not for the subtree of
+                // the one before it.
+                CancelAllHierarchyWalksLocked();
+            }
+            else if (_hierarchyWalkCancellations.TryGetValue(cancelKey, out var previous))
+            {
+                // A keyed group: only the walks this one supersedes.
                 previous.Cancel();
                 previous.Dispose();
+                _hierarchyWalkCancellations.Remove(cancelKey);
             }
+
             cancellation = new System.Threading.CancellationTokenSource();
-            _hierarchyWalkCancellations[key] = cancellation;
+            // One registration per key: a keyed walk keeps its own slot, and a
+            // click (no key) gets the empty key, which is also how the "is any
+            // walk running" count stays meaningful.
+            _hierarchyWalkCancellations[cancelKey ?? string.Empty] = cancellation;
         }
+
+        // The slot this walk registered under, so its own `finally` can remove
+        // exactly that entry and never a newer walk's.
+        string slot = cancelKey ?? string.Empty;
 
         System.Threading.CancellationToken token = cancellation.Token;
         _ = Task.Run(() =>
@@ -558,13 +580,13 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             {
                 lock (_hierarchyWalkLock)
                 {
-                    // Remove only OUR entry: a newer walk under the same key has
+                    // Remove only OUR entry: a newer walk in the same slot has
                     // already replaced it, and removing that one would leave a
                     // running walk with no handle to cancel.
-                    if (_hierarchyWalkCancellations.TryGetValue(key, out var current)
+                    if (_hierarchyWalkCancellations.TryGetValue(slot, out var current)
                         && ReferenceEquals(current, cancellation))
                     {
-                        _hierarchyWalkCancellations.Remove(key);
+                        _hierarchyWalkCancellations.Remove(slot);
                     }
                 }
                 cancellation.Dispose();
@@ -688,13 +710,29 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         {
             // Every walk, not just one: an edit invalidates whatever any walk is
             // doing, whatever key it was started under.
-            foreach (var cancellation in _hierarchyWalkCancellations.Values)
-            {
-                cancellation.Cancel();
-                cancellation.Dispose();
-            }
-            _hierarchyWalkCancellations.Clear();
+            CancelAllHierarchyWalksLocked();
         }
+    }
+
+    /// <summary>
+    /// Cancels and forgets every registered walk. The caller must hold
+    /// <c>_hierarchyWalkLock</c>.
+    /// </summary>
+    /// <remarks>
+    /// Shared by an edit (nothing a walk is doing is still valid) and by a
+    /// CLICK: the user is waiting for the node they just clicked, so the walk
+    /// started for the previous node is work nobody wants any more - and
+    /// letting it run makes the two compete for the parse semaphore, which is
+    /// what makes clicking along a tree feel like it never finishes.
+    /// </remarks>
+    private void CancelAllHierarchyWalksLocked()
+    {
+        foreach (var cancellation in _hierarchyWalkCancellations.Values)
+        {
+            cancellation.Cancel();
+            cancellation.Dispose();
+        }
+        _hierarchyWalkCancellations.Clear();
     }
 
     /// <summary>How many background walks are running right now (for tests).</summary>
@@ -1281,27 +1319,20 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// </remarks>
     private int WalkFileToLeaves(InMemoryFile file, System.Threading.CancellationToken cancellationToken)
     {
-        // A file this pass has ALREADY walked to its leaves, whose text has not
-        // changed since, has nothing for this pass to do: re-walking it would
-        // re-derive a tree that is already there.
+        // <b>The file is always walked.</b> There used to be a whole-file skip
+        // here (`IsInstanceTreeCurrent` = "this file was walked to its leaves for
+        // this text"), which returned BEFORE descending.
         //
-        // The condition is the marker and NOT "it has no children asking for a
-        // parse". An empty subtree is ambiguous: it is what a leaf module looks
-        // like AND what a file nobody has expanded yet looks like, so skipping
-        // on it would leave a whole design unparsed - which is exactly the bug
-        // this guard first shipped with. `IsInstanceTreeCurrent` is set only
-        // after a walk actually reached the leaves of this file, so it
-        // distinguishes the two.
+        // That is the wrong granularity. The decision belongs to the individual
+        // ITEM, not to the file: a file that was walked before can still hold a
+        // node whose own result is stale (an edit that changed what it exports, a
+        // project parsed after the request, a node created afterwards). A
+        // file-level skip could not see any of those - it only knew "I was here
+        // before" - so it both hid work that was needed and, worse, stopped the
+        // descent, leaving everything below that file unvisited.
         //
-        // "Parse All Items" ignores this (IgnoreReparseRequest) - see
-        // WalkAllHierarchiesToLeaves.
-        if (!InMemoryFile.IgnoreReparseRequest
-            && !file.IsIndexOnly
-            && !file.ReparseRequested
-            && file.IsInstanceTreeCurrent)
-        {
-            return 0;
-        }
+        // Skipping per item keeps the descent (see ParseInstanceItem, which
+        // returns without parsing but lets the walk continue into the children).
         LastWalkFileCount++;
 
         // The file's own bodies first: an index parse registered the block names
@@ -3742,13 +3773,24 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         string key = SystemVerilogCore.Verilog.ParsedDocument.KeyGenerator(
             source, moduleName, overrides);
 
-        // "Parse All Items" skips this cache too. It says "the text is
-        // unchanged, reuse the result", which is exactly the conclusion that row
-        // refuses to trust - the user asked for a re-parse because something
-        // looked stale, and a cache that answers "nothing changed" would leave
-        // them with the same stale tree and no way forward.
-        if (!IgnoreReparseRequest
-            && ((SystemVerilogCore.Documents.IVerilogSourceFile)source)
+        // <b>Always, including "Parse All Items".</b>
+        //
+        // The key names CONTENT: (file, module, parameter overrides). Two nodes
+        // with the same key are the same document parsed the same way, so the
+        // result is interchangeable and parsing it twice produces exactly the
+        // same thing. Re-parsing it is therefore never what the user asked for,
+        // whichever row started the walk.
+        //
+        // This used to be skipped when IgnoreReparseRequest was set, which made
+        // "Parse All Items" re-parse the same content once per node - the
+        // super-linear cost the cache exists to prevent. What that row refuses to
+        // trust is the "is this item still CURRENT?" answer (the per-item stamp
+        // in ParseInstanceItem), not the identity of the content; those are
+        // different questions and only the first one is about staleness.
+        //
+        // IsInstanceParseFresh compares the cached parse's TEXT with the file's,
+        // so a cache entry that predates an edit is not reused.
+        if (((SystemVerilogCore.Documents.IVerilogSourceFile)source)
                 .GetInstancedParsedDocument(key) is SystemVerilogCore.Verilog.ParsedDocument cached
             && IsInstanceParseFresh(cached, source))
         {
@@ -4182,21 +4224,34 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // The document version is the client's didChange version (see SetText),
         // so comparing it is what detects the edit.
         //
-        // Both checks are skipped when the pass is "Parse All Items"
-        // (IgnoreReparseRequest). That row exists because the propagation can
-        // miss, so honouring ANY of its conclusions would defeat it - including
-        // the version stamp, which only says "the text is unchanged" and not
-        // "this node's result is right".
-        if (!IgnoreReparseRequest)
+        // <b>The flag can only ADD work, never remove it.</b> It is set by
+        // propagation, which reaches an item only through the file it was
+        // parsed from - so an instance of an EDITED module that lives in
+        // another file's tree is NOT marked by that edit. Skipping on the
+        // flag alone therefore served a stale result. The version stamp is
+        // the authority; the flag just lets a pass skip the comparison when
+        // it already knows nothing happened.
+        //
+        // <b>When this returns, the walk still descends.</b> "Do not parse this
+        // item again" and "stop looking below it" are different answers: the
+        // children may still need work, so the caller continues into them with
+        // whatever result the node already holds.
+        if (!instance.ReparseRequested && IsInstanceParseCurrent(instance, source)) return;
+
+        // "Parse All Items" asks for every ITEM to be brought up to date, which
+        // this item already is - so the per-item verdict above still holds.
+        //
+        // What that row refuses to trust is the STAMP, and it is right not to:
+        // the stamp only says "the text this was parsed from is unchanged", not
+        // "this node's result is right". So the item is refreshed from the parse
+        // cache WITHOUT parsing content again (ParseInstanceNode answers from
+        // ParsedDocument.KeyGenerator, so a node whose content was already parsed
+        // costs a dictionary lookup), and the descent continues.
+        if (IgnoreReparseRequest)
         {
-            // <b>The flag can only ADD work, never remove it.</b> It is set by
-            // propagation, which reaches an item only through the file it was
-            // parsed from - so an instance of an EDITED module that lives in
-            // another file's tree is NOT marked by that edit. Skipping on the
-            // flag alone therefore served a stale result. The version stamp is
-            // the authority; the flag just lets a pass skip the comparison when
-            // it already knows nothing happened.
-            if (!instance.ReparseRequested && IsInstanceParseCurrent(instance, source)) return;
+            SystemVerilogCore.Verilog.ParsedDocument? refreshed = ParseInstanceNode(source, instantiating);
+            if (refreshed != null) instance.ParsedResult = refreshed;
+            instance.ClearReparseRequest();
         }
 
         SystemVerilogCore.Verilog.ParsedDocument? parsed = null;

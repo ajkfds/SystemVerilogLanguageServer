@@ -1464,15 +1464,55 @@ public sealed partial class LspHandler
             parentUri = NormalizeUri(parentElement.GetString() ?? string.Empty);
         }
 
-        // The click's own parse: ONE level, which is what the user is looking
+        // An explicit re-parse (the client's refresh, or a node that has to be
+        // re-read) says "do it again even if you think nothing changed". The
+        // client sends this when the USER asked for it; it is not a way for the
+        // client to second-guess the decision below.
+        bool force = parameters.TryGetProperty("force", out var forceElement)
+            && forceElement.ValueKind == JsonValueKind.True;
+
+        // <b>Whether this needs a parse is decided HERE.</b>
+        //
+        // The click's own parse is ONE level, which is what the user is looking
         // at right now (the node's own instantiations). This is the parse whose
         // diagnostics the client shows, so it runs before the reply.
-        bool parsedAsInstance = instancePath != null
-            && instancePath.Count > 0
-            && file.RebuildAsInstance(parentUri, instancePath);
-        if (!parsedAsInstance)
+        //
+        // `RebuildAsInstance` / `Rebuild` are no-ops when the document already
+        // shows this selection for this text (see IsSelectionApplied), so the
+        // client can send every click unconditionally: the server skips the
+        // duplicate and still answers with the fold ranges, the parse key and
+        // the "was it fresh" flag. Coalescing, caching and dependency
+        // invalidation all stay on this side of the wire, where the data is.
+        bool parsedAsInstance;
+        if (force)
         {
-            file.Rebuild();
+            // A forced re-parse of an instance re-applies the selection it is
+            // already showing; a forced re-parse of a file re-parses the file.
+            parsedAsInstance = instancePath != null
+                && instancePath.Count > 0
+                && file.ForceRebuildAsInstance(parentUri, instancePath);
+            if (!parsedAsInstance) file.Rebuild();
+        }
+        else
+        {
+            parsedAsInstance = instancePath != null
+                && instancePath.Count > 0
+                && file.RebuildAsInstance(parentUri, instancePath);
+            if (!parsedAsInstance)
+            {
+                // A plain FILE node: parse the file unless it already shows
+                // exactly that for this text.
+                //
+                // The check lives HERE and not inside Rebuild(): Rebuild() is
+                // also the second pass of the full parse, whose whole purpose
+                // is to re-parse UNCHANGED text so forward references resolve.
+                // A "nothing changed" shortcut inside it silently broke that
+                // (measured: every forward reference stayed unresolved).
+                if (!file.IsSelectionApplied(InMemoryFile.PlainSelectionIdentity))
+                {
+                    file.Rebuild();
+                }
+            }
         }
         PushDiagnostics(project, uri);
 
@@ -1534,6 +1574,12 @@ public sealed partial class LspHandler
         {
             parsed = true,
             instance = parsedAsInstance,
+            // What the document now shows, as the same key the instance parse
+            // cache uses. The client does not need it to decide anything (that
+            // is the point of moving the decision here) - it is reported so the
+            // two sides can be compared while diagnosing, and so a host that
+            // wants to correlate a click with a parse-log line can.
+            parseKey = file.CurrentParseKey,
             foldRanges = ToFoldRangeDto(file.GetOtherBlockFoldRanges()),
         };
     }

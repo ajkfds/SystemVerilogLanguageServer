@@ -4784,8 +4784,22 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // is still not fully parsed and a later pass has real work to do.
         if (!_indexOnly) ClearReparseRequest();
 
+        // A full parse of the file itself is the "plain file" selection, so a
+        // click on a FILE node for unchanged text has nothing to do. Stamped
+        // here because this is the one place every plain parse goes through
+        // (Rebuild, BuildHierarchy, the background walk, didChange).
+        //
+        // An index parse is deliberately excluded: it skipped the bodies, so it
+        // cannot satisfy a click (IsSelectionApplied refuses it too).
+        if (!_indexOnly) MarkSelectionApplied(PlainSelectionIdentity);
+
         LogParseResult(parsedDoc, parseMode, stopwatch.Elapsed);
     }
+
+    /// <summary>
+    /// The selection identity of a plain file parse (no instance applied).
+    /// </summary>
+    internal const string PlainSelectionIdentity = "file";
 
     /// <summary>
     /// Writes one line about the parse that just finished: <b>when, which key,
@@ -5151,6 +5165,92 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     internal InstanceSelection? SelectedInstance { get; private set; }
 
     /// <summary>
+    /// The parse the document is currently showing, as the identity the client
+    /// addressed it with (<c>rtl/reparse</c>): <c>"file"</c> for a plain file
+    /// parse, or <c>"instance|parentUri|a.b"</c> for a chain.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>This is what lets the server own the "do I need to parse?" decision.</b>
+    /// The client only says which node the user clicked; whether that costs a
+    /// parse is a question about the data layer, and the answer lives here. The
+    /// client used to keep its own "already parsed" marks, which meant two
+    /// copies of the same judgement - and the copy without the parse cache, the
+    /// dependency generation and the resolution tree could not be right.
+    /// </para>
+    /// <para>
+    /// Only meaningful together with the two stamps below: an identity says
+    /// WHICH selection was applied, the stamps say WHETHER the text and the
+    /// project have moved since. Together they mean "the document already shows
+    /// this selection for this text".
+    /// </para>
+    /// </remarks>
+    private string? _appliedSelection;
+    private ulong _appliedSelectionVersion;
+    private long _appliedSelectionGeneration;
+
+    /// <summary>
+    /// Whether the document already shows <paramref name="identity"/> for its
+    /// CURRENT text and project generation, so applying it again would parse
+    /// the same content twice.
+    /// </summary>
+    /// <param name="identity">the selection, as <c>rtl/reparse</c> addresses it</param>
+    internal bool IsSelectionApplied(string identity)
+    {
+        // No result means nothing was applied yet, whatever the stamps say.
+        if (_parsedDocument?.Root == null) return false;
+
+        // An index-only parse knows the block names and skipped the bodies, so
+        // it is never "the selection is applied": the first real click must
+        // parse. Same rule as IsInstanceTreeCurrent / IsBuilt.
+        if (_indexOnly) return false;
+
+        // The same two stamps the instance currency check uses: the version
+        // covers this file's own text (the client's didChange), and the
+        // generation covers anything that can change what this file RESOLVES
+        // to - a dependency arriving, changing or leaving the project.
+        return _appliedSelection == identity
+            && _appliedSelectionVersion == DocumentVersion
+            && _appliedSelectionGeneration == ResolutionGeneration;
+    }
+
+    /// <summary>
+    /// Records that <paramref name="identity"/> is what the document now shows,
+    /// stamped with the text and generation it was parsed from.
+    /// </summary>
+    internal void MarkSelectionApplied(string identity)
+    {
+        _appliedSelection = identity;
+        _appliedSelectionVersion = DocumentVersion;
+        _appliedSelectionGeneration = ResolutionGeneration;
+    }
+
+    /// <summary>
+    /// The <c>ParsedDocument.KeyGenerator</c> value of the parse this document
+    /// is showing - the same key the instance parse cache uses.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Reported to the client so it never has to derive a parse identity of its
+    /// own. It is <c>project/path[:module[:PARAM=value,...]]</c>: the file plus,
+    /// for an instance, the target module and the parameter overrides actually
+    /// applied. Two nodes that resolve to the same content therefore report the
+    /// same key, which is exactly the granularity the cache already uses.
+    /// </para>
+    /// </remarks>
+    internal string CurrentParseKey
+    {
+        get
+        {
+            InstanceSelection? selection = SelectedInstance;
+            return selection == null
+                ? SystemVerilogCore.Verilog.ParsedDocument.KeyGenerator(this, null, null)
+                : SystemVerilogCore.Verilog.ParsedDocument.KeyGenerator(
+                    this, selection.ModuleName, selection.ParameterOverrides);
+        }
+    }
+
+    /// <summary>
     /// An instance a document is displayed as: the file the instantiation is
     /// written in, the instantiated building-block name and the parameter
     /// overrides written there.
@@ -5176,6 +5276,8 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     {
         InstanceSelection? selection = SelectedInstance;
         if (selection == null) return false;
+        // No identity, so no "already applied" shortcut: an EDIT must always
+        // produce a new parse, and this is the path an edit takes.
         return ParseAndApplyInstance(selection.ParentUri, selection.ModuleName, selection.ParameterOverrides);
     }
 
@@ -5210,8 +5312,35 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     internal bool RebuildAsInstance(string? parentUri, IReadOnlyList<string> instancePath)
     {
+        return RebuildAsInstance(parentUri, instancePath, force: false);
+    }
+
+    /// <summary>
+    /// Re-parses this document as the given instance, or answers "already
+    /// showing it" without parsing.
+    /// </summary>
+    /// <param name="force">
+    /// Parses even when the document already shows this selection for this
+    /// text. Used by an explicit re-parse request.
+    /// </param>
+    internal bool RebuildAsInstance(
+        string? parentUri, IReadOnlyList<string> instancePath, bool force)
+    {
         if (instancePath.Count == 0) return false;
         if (_manualSymbols) return false;
+
+        // <b>The server owns the "does this need a parse?" decision.</b> The
+        // client only reports which node was clicked; whether that costs a
+        // parse depends on the parse cache, the dependency generation and the
+        // text version - none of which a UI can see. When the document already
+        // shows this exact selection for this exact text, answering here (with
+        // the same result the parse would produce) is the whole optimisation.
+        //
+        // It has to be HERE, at the entry point every click goes through, and
+        // not in the caller: the caller cannot tell "already applied" from
+        // "failed", and a failure must stay retryable.
+        string identity = InstanceSelectionIdentity(parentUri, instancePath);
+        if (!force && IsSelectionApplied(identity)) return true;
 
         // The path is a chain that starts at the file the expansion request was
         // made on (the node chain's ROOT, sent as parentUri), not at this file
@@ -5252,9 +5381,38 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
                 or SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance)
         {
             return ParseAndApplyInstance(
-                parentUri, instantiating.SourceName, instantiating.ParameterOverrides);
+                parentUri, instantiating.SourceName, instantiating.ParameterOverrides, identity);
         }
         return false;
+    }
+
+    /// <summary>
+    /// Re-parses this document as the given instance <b>even when it already
+    /// shows that selection</b>, which is what an explicit re-parse request
+    /// asks for.
+    /// </summary>
+    internal bool ForceRebuildAsInstance(string? parentUri, IReadOnlyList<string> instancePath)
+        => RebuildAsInstance(parentUri, instancePath, force: true);
+
+    /// <summary>
+    /// The identity of a click on an instance node, built from the SAME
+    /// coordinates <c>rtl/reparse</c> carries: the chain's base file plus the
+    /// instance names below it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Deliberately not derived from the module name / overrides it resolves
+    /// to: resolving is what the click is FOR, so an identity that required
+    /// resolution could only be compared after doing the work it is meant to
+    /// skip. The coordinates are exactly what the client sent, so comparing
+    /// them is free - and two different nodes always differ, which is what
+    /// keeps a click on ANOTHER node from being treated as a duplicate.
+    /// </para>
+    /// </remarks>
+    internal static string InstanceSelectionIdentity(
+        string? parentUri, IReadOnlyList<string> instancePath)
+    {
+        return "instance|" + (parentUri ?? string.Empty) + "|" + string.Join(".", instancePath);
     }
 
     /// <summary>
@@ -5293,7 +5451,8 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private bool ParseAndApplyInstance(
         string? parentUri,
         string moduleName,
-        Dictionary<string, SystemVerilogCore.Verilog.Expressions.Expression> overrides)
+        Dictionary<string, SystemVerilogCore.Verilog.Expressions.Expression> overrides,
+        string? instanceIdentity = null)
     {
         if (_manualSymbols) return false;
         if (string.IsNullOrEmpty(moduleName)) return false;
@@ -5365,6 +5524,14 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             ModuleName = moduleName,
             ParameterOverrides = overrides,
         };
+
+        // The document now shows THIS selection for the current text, so a
+        // second click on the same node is answered without parsing (see
+        // IsSelectionApplied). Recorded only after a real instance parse: the
+        // fallback paths above return false and must leave the old identity in
+        // place, otherwise the next click would skip a parse that never
+        // happened - the same trap as stamping a failed instance parse.
+        if (!string.IsNullOrEmpty(instanceIdentity)) MarkSelectionApplied(instanceIdentity);
 
         lock (_buildLock)
         {

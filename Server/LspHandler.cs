@@ -241,6 +241,57 @@ public sealed partial class LspHandler
     }
 
     /// <summary>
+    /// Removes the files the scan decided are gone, skipping any that became
+    /// OPEN in the meantime - as one critical section with the open-URI test.
+    /// </summary>
+    /// <param name="candidates">Absolute paths (or URIs) the scan found missing on disk.</param>
+    /// <param name="remove">Called with a candidate's URI when it may be dropped.</param>
+    /// <returns>How many were removed.</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>The race this closes.</b> The scan enumerated the missing files on its
+    /// own thread and then removed them, testing <see cref="IsOpenUri"/> first -
+    /// but that test released the lock immediately, so this interleaving was
+    /// possible:
+    /// </para>
+    /// <list type="number">
+    /// <item>the scan collects <c>a.sv</c> as "missing on disk";</item>
+    /// <item>the user opens <c>a.sv</c>, and <c>didOpen</c> registers the buffer;</item>
+    /// <item>the scan removes <c>a.sv</c> - <b>the file the user is editing</b>.</item>
+    /// </list>
+    /// <para>
+    /// The removal then wins over the buffer: the tree loses the file, the
+    /// parse result is discarded, and the open document is a document the
+    /// project no longer has. Re-checking "is it open?" just before removing
+    /// (what this used to do) narrows the window but cannot close it, because
+    /// the check and the removal were still two separate steps.
+    /// </para>
+    /// <para>
+    /// Taking the same lock <c>didOpen</c> takes makes the two orders the only
+    /// possibilities, and <b>both keep the buffer</b>: a <c>didOpen</c> that
+    /// arrives first makes this skip the file, and one that arrives after the
+    /// removal re-registers it.
+    /// </para>
+    /// </remarks>
+    private int RemoveUnlessOpen(
+        IReadOnlyList<string> candidates, Action<string> remove)
+    {
+        int removed = 0;
+        lock (_openUrisLock)
+        {
+            foreach (string uri in candidates)
+            {
+                // Inside the same critical section as the removal: an open
+                // document is never dropped, however the two threads interleave.
+                if (_openUris.Contains(uri)) continue;
+                remove(uri);
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    /// <summary>
     /// The open URIs as a snapshot, so a caller can iterate them while the
     /// client keeps opening / closing documents.
     /// </summary>
@@ -448,6 +499,10 @@ public sealed partial class LspHandler
         // extension only registers one static "Show Menu..." command.
         _requestHandlers["rtl/hierarchyMenu"] = HandleHierarchyMenu;
         _requestHandlers["rtl/hierarchyMenuInvoke"] = HandleHierarchyMenuInvoke;
+        // The ids the client must register a command for. A request rather than
+        // a build step because the catalog is a RUNTIME value: the wrapper adds
+        // rows from its settings file, which no build of the client can see.
+        _requestHandlers["rtl/hierarchyMenuCommandIds"] = HandleHierarchyMenuCommandIds;
         // Live log tail (see LspHandler.Log.cs). A request, not a notification,
         // because the client needs the answer ("on, and N dropped") to decide
         // whether to open its own Output channel.
@@ -1166,6 +1221,18 @@ public sealed partial class LspHandler
     {
         if (project.WorkspaceRoots.Count == 0) return;
 
+        // <b>Collect first, remove second, and let ONE lock decide.</b>
+        //
+        // Collecting is the slow part (a File.Exists per file, so real I/O), and
+        // it must not hold the open-URI lock: that lock is what didOpen takes,
+        // and holding it across a directory walk would stall every open. So the
+        // list is built without it - but the removal is then done under it (see
+        // RemoveUnlessOpen), because between collecting and removing the user can
+        // open a file the scan decided was gone.
+        //
+        // A file that is open RIGHT NOW is still skipped here: that is the cheap
+        // filter that keeps the candidate list small, not the guarantee. The
+        // guarantee is the lock in RemoveUnlessOpen.
         List<string> stale = new();
         foreach (ISystemVerilogFile f in project.Files)
         {
@@ -1179,10 +1246,8 @@ public sealed partial class LspHandler
             stale.Add(file.Id);
         }
 
-        foreach (string id in stale)
-        {
-            project.RemoveFile(id);
-        }
+        if (stale.Count == 0) return;
+        RemoveUnlessOpen(stale, project.RemoveFile);
     }
 
     /// <summary>

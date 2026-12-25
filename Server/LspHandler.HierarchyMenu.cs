@@ -90,6 +90,30 @@ public sealed partial class LspHandler
     /// Runs one menu entry for the node and returns what the client should
     /// show (text to display, a path to reveal, or text to copy).
     /// </summary>
+    /// <summary>
+    /// The catalog entry ids the client must register a VS Code command for.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Answered from the catalog at run time, not from a list in the client.</b>
+    /// The extension used to hold a hand-written array of ids that a test
+    /// compared against <c>HierarchyMenuCatalog</c>. That cannot cover a row a
+    /// HOST adds: the wrapper contributes rows from its settings file, they are
+    /// written into <c>package.json</c> so VS Code shows them, but the client had
+    /// never registered their commands - so clicking one reported "command not
+    /// found".
+    /// </para>
+    /// <para>
+    /// The wrapper answers this too (it runs this same handler), so its own rows
+    /// are included without the client knowing the wrapper exists.
+    /// </para>
+    /// </remarks>
+    private object? HandleHierarchyMenuCommandIds(
+        JsonElement parameters, CancellationToken cancellationToken)
+    {
+        return SystemVerilogCore.Menus.HierarchyMenuManifest.CommandIds();
+    }
+
     private object? HandleHierarchyMenuInvoke(JsonElement parameters, CancellationToken cancellationToken)
     {
         string id = ReadString(parameters, "id") ?? string.Empty;

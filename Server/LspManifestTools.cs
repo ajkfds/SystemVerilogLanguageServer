@@ -124,4 +124,23 @@ public static class LspManifestTools
         Console.Out.Write('\n');
         return Success;
     }
+
+    /// <summary>
+    /// Prints the catalog entry ids the client must register a command for, as
+    /// <c>{ "prefix": "...", "ids": [ ... ] }</c>.
+    /// </summary>
+    /// <remarks>
+    /// <b>This is what lets the client stop carrying a copy.</b> The extension
+    /// used to hold a hand-written array of ids and a test compared it with the
+    /// catalog - which cannot work once a host (the wrapper) adds rows, because
+    /// those rows are not in the repository the client is built from. Asking at
+    /// run time makes the catalog the only list.
+    /// </remarks>
+    /// <returns>A process exit code.</returns>
+    public static int RunPrintHierarchyMenuCommandIds()
+    {
+        Console.Out.Write(SystemVerilogCore.Menus.HierarchyMenuManifest.ToCommandIdsJson());
+        Console.Out.Write('\n');
+        return Success;
+    }
 }

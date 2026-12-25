@@ -59,6 +59,15 @@ internal static class Program
             return;
         }
 
+        // The ids the client registers commands for. Asked for at run time so a
+        // host's own rows (the wrapper's) reach the client without the client
+        // carrying a list that has to be kept in step.
+        if (args.Length > 0 && args[0] == "--hierarchy-menu-command-ids")
+        {
+            Environment.ExitCode = LspManifestTools.RunPrintHierarchyMenuCommandIds();
+            return;
+        }
+
         // Debugging transport: `--port <n>` makes the server listen on the
         // loopback interface instead of using stdin/stdout. The extension then
         // connects to that port (see SVLSP_SERVER_PORT in extension.js), which

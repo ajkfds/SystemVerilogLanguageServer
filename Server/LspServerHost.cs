@@ -112,14 +112,60 @@ public static class LspServerHost
 
                     if (isRequest)
                     {
-                        object? result = handler.TryHandleRequest(message.Method, parameters, cancellationToken, out var r)
-                            ? r
-                            : throw new InvalidOperationException($"Method not found: {message.Method}");
-                        await writer.WriteMessageAsync(new LspMessage
+                        // <b>Requests run CONCURRENTLY; the loop keeps reading.</b>
+                        //
+                        // A handler used to be called inline, so the whole
+                        // session stopped until it returned: a click's parse
+                        // (which can be a second on a large module) blocked
+                        // every other command - hover, the tree listing, even
+                        // another click. Measured as "while parsing, no other
+                        // command is accepted".
+                        //
+                        // The handlers are already written for this: they take
+                        // the semaphores they need and the writer serialises its
+                        // own frames, so two answers can never interleave. What
+                        // must stay ORDERED is notifications (didChange before
+                        // the parse that reads it), and those are still handled
+                        // inline below - only requests are dispatched.
+                        //
+                        // `initialize` is the one exception: nothing may run
+                        // before it answered, and the client does not send
+                        // anything else until it has.
+                        if (message.Method == "initialize" || message.Method == "shutdown")
                         {
-                            Id = message.Id,
-                            Result = result,
-                        }, cancellationToken);
+                            object? initResult = Invoke(handler, message.Method, parameters, cancellationToken);
+                            await writer.WriteMessageAsync(new LspMessage
+                            {
+                                Id = message.Id,
+                                Result = initResult,
+                            }, cancellationToken);
+                        }
+                        else
+                        {
+                            // Not awaited: the next message is read immediately.
+                            _ = Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    object? result = Invoke(handler, message.Method, parameters, cancellationToken);
+                                    await writer.WriteMessageAsync(new LspMessage
+                                    {
+                                        Id = message.Id,
+                                        Result = result,
+                                    }, cancellationToken).ConfigureAwait(false);
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    // shutting down: the client is gone
+                                }
+                                catch (Exception ex)
+                                {
+                                    options.WriteLog($"error handling {message.Method}: {ex}");
+                                    await WriteErrorAsync(writer, message.Id, -32603,
+                                        $"Internal error: {ex.Message}", cancellationToken).ConfigureAwait(false);
+                                }
+                            }, cancellationToken);
+                        }
                     }
                     else
                     {
@@ -151,6 +197,22 @@ public static class LspServerHost
         {
             // graceful shutdown
         }
+    }
+
+    /// <summary>
+    /// Runs one request handler and returns its result.
+    /// </summary>
+    /// <remarks>
+    /// Shared by the inline path (<c>initialize</c> / <c>shutdown</c>, which
+    /// must be answered before anything else runs) and the concurrent path, so
+    /// the two cannot drift in how they report an unknown method.
+    /// </remarks>
+    private static object? Invoke(
+        LspHandler handler, string method, JsonElement parameters, CancellationToken cancellationToken)
+    {
+        return handler.TryHandleRequest(method, parameters, cancellationToken, out var result)
+            ? result
+            : throw new InvalidOperationException($"Method not found: {method}");
     }
 
     /// <summary>

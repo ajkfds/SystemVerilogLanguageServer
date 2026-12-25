@@ -1552,8 +1552,20 @@ public sealed partial class LspHandler
         // instantiated module's own source that was just re-parsed above. The
         // two are different documents, so passing `file` would resolve the
         // chain against the wrong tree and materialise nothing.
-        InMemoryFile? chainBase = _core.FindFileByUri(walkRoot.Uri);
-        if (chainBase != null) TryMaterializeClickedLevel(walkRoot, chainBase);
+        //
+        // <b>Phase 1 runs in the BACKGROUND now.</b>
+        //
+        // It used to run here, on the request thread, so the reply carried a
+        // level that was already materialised. The cost was that the whole
+        // message loop stopped for the duration: parsing one large module made
+        // every other command wait, which is the reported "while it is parsing,
+        // nothing else is accepted".
+        //
+        // The level is not needed to ANSWER this request - the client asks for
+        // it with its own rtl/hierarchy call - so it is started here and the
+        // reply goes out immediately. The push that follows tells the client
+        // the level landed (see NotifyItemPresentationChanged).
+        _core.ReparseLevelInBackgroundFor(walkRoot);
 
         // PHASE 2, in the background: everything BELOW that level. The first
         // load only built the building-block index (names, bodies skipped), so
@@ -1594,35 +1606,6 @@ public sealed partial class LspHandler
             result.Add(new FoldRangeDto { StartLine = startLine, EndLine = endLine });
         }
         return result;
-    }
-
-    /// <summary>
-    /// Runs phase 1 of the hierarchy walk on the request thread: parses the
-    /// bodies the clicked level needs and pushes the level.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// Failure here must not fail <c>rtl/reparse</c>: the walk repeats phase 1
-    /// in the background, so the tree still fills in - only later. So a failure
-    /// is logged and swallowed.
-    /// </para>
-    /// <para>
-    /// The token is <see cref="CancellationToken.None"/> on purpose. This is the
-    /// parse the user is waiting for, so it must not be abandoned by the walk it
-    /// is about to start; the walk has its own token for phase 2.
-    /// </para>
-    /// </remarks>
-    private void TryMaterializeClickedLevel(
-        InMemorySystemVerilogCore.HierarchyWalkRoot walkRoot, InMemoryFile file)
-    {
-        try
-        {
-            _core.MaterializeHierarchyLevel(file, walkRoot, CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            Options.WriteLog($"rtl/reparse: phase 1 failed for {walkRoot.Uri}: {ex.Message}");
-        }
     }
 
     private object? HandleShutdown(JsonElement parameters, CancellationToken cancellationToken) => null;

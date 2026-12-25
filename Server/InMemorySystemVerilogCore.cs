@@ -60,11 +60,37 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// <para>
     /// Lives on the core rather than on a project because the host owns one
     /// handler for the whole session, while items live in per-project trees.
-    /// Each <see cref="InMemoryProject"/> forwards its items' notifications
-    /// here.
     /// </para>
     /// </summary>
     internal Action<string>? PresentationChangedNotification { get; set; }
+
+    /// <summary>
+    /// Subscribed to every item's <see cref="SystemVerilogCore.Data.VerilogItem.PresentationChanged"/>,
+    /// so a level that lands during a walk reaches the client.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Synchronous, on the thread that announced the change.</b> The push
+    /// has always been called from the thread doing the work (the message loop
+    /// for didSave, a walk's task for a parsed level), and
+    /// <c>LspStreamWriter</c> serialises its own frames, so no extra thread is
+    /// needed - and adding one would break the callers that collect
+    /// notifications into a plain list.
+    /// </para>
+    /// <para>
+    /// <b>Why the client can take a burst.</b> A walk announces one node per
+    /// instance, so a click on a deep design produces many of these. Each is a
+    /// tiny frame ("something changed, ask again"), and the client coalesces the
+    /// redraw itself (VS Code batches tree-change events). Dropping the
+    /// announcements instead would be the bug this method exists to fix.
+    /// </para>
+    /// </remarks>
+    internal void NotifyItemPresentationChanged(SystemVerilogCore.Data.VerilogItem item)
+    {
+        // A pending push already covers this change: the client re-asks for the
+        // whole tree, so one more reason string would add nothing.
+        PresentationChangedNotification?.Invoke("hierarchyChanged");
+    }
 
     public Task<ISystemVerilogProject> GetProjectAsync(string projectId, CancellationToken cancellationToken = default)
     {
@@ -663,6 +689,31 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         }, token);
 
         lock (_levelParseLock) _pendingLevelParses.Add(task);
+    }
+
+    /// <summary>
+    /// Parses the level <paramref name="root"/> addresses in the background and
+    /// pushes the result - the non-blocking form of the click's phase 1.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the click path does not do this inline.</b> Phase 1 materialises
+    /// one level, which on a large module is a full parameter-overridden parse.
+    /// Doing it on the request thread stopped the LSP message loop for that
+    /// long, so no other command was accepted - the reported "it does not take
+    /// other commands while parsing".
+    /// </para>
+    /// <para>
+    /// The reply does not need the level: the client asks for it with its own
+    /// <c>rtl/hierarchy</c> request. So this runs detached and the push tells
+    /// the client when the level landed.
+    /// </para>
+    /// </remarks>
+    internal void ReparseLevelInBackgroundFor(HierarchyWalkRoot root)
+    {
+        InMemoryFile? file = FindFileByUri(root.Uri);
+        if (file == null) return;
+        ReparseLevelInBackground(file, root, System.Threading.CancellationToken.None);
     }
 
     /// <summary>The level parses started by <see cref="ReparseLevelInBackground"/>.</summary>
@@ -3693,7 +3744,22 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
 
         try
         {
-            EnsureWorkspaceIndexed();
+            // <b>NOT EnsureWorkspaceIndexed() here.</b>
+            //
+            // That call enumerates every file of the project
+            // (EnsureProjectIndexed -> project.Files, which also allocates a
+            // fresh List on each get), and this method runs once per NODE - so
+            // the walk was O(nodes x files): on a 1000-file design with a
+            // 1000-node tree that is a million dictionary probes plus a
+            // thousand list allocations, dwarfing the 1 ms parses it was
+            // interleaved with. Measured as "1 parse is 1 ms but only a few
+            // dozen happen per second".
+            //
+            // Indexing is a WORKSPACE-level step (a file appeared / a root was
+            // inferred), so it runs where that happens: the workspace scan, the
+            // rescan, and the moment a root becomes known. A node listing only
+            // needs the files its own tree reaches, and those are promoted by
+            // EnsureBuiltForResolve on the path that walks them.
 
             lock (_hierarchyUpdateSemaphore)
             {
@@ -3704,9 +3770,18 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
                     ? instance.InstancedBuildingBlockName
                     : null;
 
+                // The presentation hook lives on the CORE (one handler for the
+                // session), while this method is on the FILE - so it is reached
+                // through the owning project. Null in a headless run, where the
+                // factory simply does not subscribe.
+                InMemorySystemVerilogCore? core = (project as InMemoryProject)?.Core;
+                Action<SystemVerilogCore.Data.VerilogItem>? presentationChanged =
+                    core == null ? null : core.NotifyItemPresentationChanged;
+
                 return SystemVerilogCore.Data.VerilogTreeUpdater.Update(
                     item,
-                    new SystemVerilogCore.Data.VerilogItemFactory(project, ParseInstanceItem),
+                    new SystemVerilogCore.Data.VerilogItemFactory(
+                        project, ParseInstanceItem, presentationChanged),
                     buildingBlockName,
                     parseIfNeeded);
             }
@@ -4146,9 +4221,14 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     internal static void EnsureProjectIndexed(InMemoryProject? project)
     {
         if (project == null) return;
-        foreach (ISystemVerilogFile file in project.Files)
+
+        // `FilesInternal` is the live dictionary, not the `Files` property:
+        // that one allocates a fresh List on EVERY get (see InMemoryProject.Files),
+        // and this used to run once per hierarchy NODE - a thousand list
+        // allocations for a thousand-node walk, before any parse.
+        foreach (InMemoryFile file in project.FilesInternal)
         {
-            if (file is InMemoryFile mem) mem.EnsureIndexBuilt();
+            file.EnsureIndexBuilt();
         }
     }
 

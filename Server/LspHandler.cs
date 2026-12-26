@@ -820,7 +820,20 @@ public sealed partial class LspHandler
         // project with many files/instances show its tree quickly.
         _preparation.SetState(WorkspacePreparationState.Indexing);
         PushWorkspaceState();
-        IndexFiles(added, CancellationToken.None);
+        // <b>The index reports while it runs.</b> Each finished file is one more
+        // whose building blocks the tree can list, so the view fills in instead
+        // of appearing all at once at the end - the reported "the RTL Hierarchy
+        // takes a long time to show anything". Batched, so the client's
+        // re-requests stay proportional to the workspace rather than to its file
+        // count (see ScanPushBatchSize).
+        int sinceIndexPush = 0;
+        IndexFiles(added, CancellationToken.None, done =>
+        {
+            if (System.Threading.Interlocked.Increment(ref sinceIndexPush) % ScanPushBatchSize != 0) return;
+            _preparation.SetCounts(added.Count, done, 0);
+            PushHierarchyInvalidated("workspaceIndexing");
+            PushWorkspaceState();
+        });
         _preparation.SetIndexedCount(added.Count);
 
         // The full parse runs next, still off the request path. It is what makes
@@ -962,16 +975,20 @@ public sealed partial class LspHandler
     /// </para>
     /// </remarks>
     internal static void IndexFilesForTest(IReadOnlyList<InMemoryFile> files, CancellationToken cancellationToken)
-        => IndexFiles(files, cancellationToken);
+        => IndexFiles(files, cancellationToken, onProgress: null);
 
     /// <summary>
     /// The initial index pass. <see cref="IndexFilesForTest"/> is the same call
     /// for the test suite: this stage runs in parallel, so its contract is
     /// pinned directly rather than through <c>initialize</c>.
     /// </summary>
-    private static void IndexFiles(IReadOnlyList<InMemoryFile> files, CancellationToken cancellationToken)
+    private static void IndexFiles(
+        IReadOnlyList<InMemoryFile> files,
+        CancellationToken cancellationToken,
+        Action<int>? onProgress)
     {
-        int indexed = RunPerFile(files, "index", f => f.EnsureIndexBuilt(), cancellationToken);
+        int indexed = RunPerFile(
+            files, "index", f => f.EnsureIndexBuilt(), cancellationToken, onProgress);
         if (indexed < 0) return;   // cancelled: RunPerFile already reported it
         Console.Error.WriteLine($"workspace: {files.Count} SystemVerilog/Verilog files indexed");
     }
@@ -1003,9 +1020,15 @@ public sealed partial class LspHandler
         IReadOnlyList<InMemoryFile> files,
         string stage,
         Action<InMemoryFile> body,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<int>? onProgress = null)
     {
         if (files.Count == 0) return 0;
+
+        // How many files have finished, so the caller can publish progress while
+        // the pass is still running (see LoadWorkspaceFiles: the tree fills in
+        // instead of appearing all at once at the end).
+        int completed = 0;
 
         int workerCount = Math.Min(files.Count, Math.Max(1, Environment.ProcessorCount));
 
@@ -1034,6 +1057,13 @@ public sealed partial class LspHandler
                     catch (Exception ex)
                     {
                         (failures ??= new()).Enqueue(ex);
+                    }
+                    finally
+                    {
+                        // Counted even on failure: "how far the pass got" is what
+                        // the progress report means, and a file that failed still
+                        // got its turn.
+                        onProgress?.Invoke(System.Threading.Interlocked.Increment(ref completed));
                     }
                 });
         }
@@ -1125,6 +1155,9 @@ public sealed partial class LspHandler
     private List<InMemoryFile> ScanWorkspaceFiles(InMemoryProject project, CancellationToken cancellationToken)
     {
         List<InMemoryFile> changed = new();
+        // How many files have been registered since the last push (see
+        // ScanPushBatchSize): the tree fills in while the scan is still running.
+        int sincePush = 0;
         var extensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         { ".sv", ".svh", ".v", ".vh" };
 
@@ -1204,12 +1237,49 @@ public sealed partial class LspHandler
                     registered = project.AddOrUpdateFileIfChanged(uri, file, text, isSystemVerilog);
                 });
                 if (registered != null && !registered.IsBuilt) changed.Add(registered);
+
+                // <b>Tell the client as the workspace fills in.</b> The tree is
+                // built from the directory listing, so a push now makes the view
+                // show the files registered so far instead of nothing. Without
+                // this the whole scan had to finish first, and a large checkout
+                // showed an empty RTL Hierarchy for its whole duration - the
+                // reported "it takes a long time before the tree appears".
+                if (++sincePush >= ScanPushBatchSize)
+                {
+                    sincePush = 0;
+                    PushHierarchyInvalidated("workspaceScanning");
+                    PushWorkspaceState();
+                }
             }
         }
 
         PruneDeletedWorkspaceFiles(project);
         return changed;
     }
+
+    /// <summary>
+    /// How many files the scan registers before telling the client the tree
+    /// changed, so a big workspace fills in while it is still being read.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>The reported symptom.</b> The RTL Hierarchy stayed empty for a long
+    /// time after startup. The scan registered every file of the workspace and
+    /// only THEN pushed <c>rtl/hierarchyInvalidated</c>, so on a large checkout
+    /// the tree appeared all at once at the end - the user watched an empty view
+    /// while the scan was working, with nothing to show that anything was
+    /// happening.
+    /// </para>
+    /// <para>
+    /// <b>Why a batch and not every file.</b> The tree is drawn from the
+    /// directory listing, so each push makes the client re-ask for the folders it
+    /// has expanded. One push per file would flood the client with re-requests
+    /// during the scan; a push every few dozen files keeps the view filling in
+    /// visibly while keeping the request count proportional to the workspace
+    /// size, not to its file count times its depth.
+    /// </para>
+    /// </remarks>
+    private const int ScanPushBatchSize = 25;
 
     /// <summary>
     /// Drops files that vanished from disk so the workspace tree does not keep

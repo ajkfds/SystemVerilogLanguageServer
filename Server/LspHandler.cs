@@ -1529,55 +1529,31 @@ public sealed partial class LspHandler
             parentUri = NormalizeUri(parentElement.GetString() ?? string.Empty);
         }
 
-        // An explicit re-parse (the client's refresh, or a node that has to be
-        // re-read) says "do it again even if you think nothing changed". The
-        // client sends this when the USER asked for it; it is not a way for the
-        // client to second-guess the decision below.
-        bool force = parameters.TryGetProperty("force", out var forceElement)
-            && forceElement.ValueKind == JsonValueKind.True;
-
-        // <b>Whether this needs a parse is decided HERE.</b>
+        // <b>A CLICK ALWAYS PARSES.</b>
         //
-        // The click's own parse is ONE level, which is what the user is looking
-        // at right now (the node's own instantiations). This is the parse whose
-        // diagnostics the client shows, so it runs before the reply.
+        // The user pointed at a node and asked to look at it, so the document is
+        // re-parsed as that node - every time, whether or not the previous
+        // result still looks current. Skipping it was the earlier design (a
+        // selection stamp decided "nothing changed"); it made a click unable to
+        // refresh anything the stamp could not see, and "I clicked it and
+        // nothing happened" is indistinguishable from a broken tree.
         //
-        // `RebuildAsInstance` / `Rebuild` are no-ops when the document already
-        // shows this selection for this text (see IsSelectionApplied), so the
-        // client can send every click unconditionally: the server skips the
-        // duplicate and still answers with the fold ranges, the parse key and
-        // the "was it fresh" flag. Coalescing, caching and dependency
-        // invalidation all stay on this side of the wire, where the data is.
-        bool parsedAsInstance;
-        if (force)
+        // What still saves work is the CONTENT cache inside the parse
+        // (`ParsedDocument.KeyGenerator`): re-parsing the same (file, module,
+        // overrides) triple answers from it, so "always parse" costs a lookup
+        // when the content genuinely did not change - not a second parse of
+        // identical text.
+        //
+        // `force` on the request is still accepted (and ignored): it used to be
+        // the only way to get this behaviour, so an older client sending it must
+        // not be an error.
+        bool parsedAsInstance = instancePath != null
+            && instancePath.Count > 0
+            && file.ForceRebuildAsInstance(parentUri, instancePath);
+        if (!parsedAsInstance)
         {
-            // A forced re-parse of an instance re-applies the selection it is
-            // already showing; a forced re-parse of a file re-parses the file.
-            parsedAsInstance = instancePath != null
-                && instancePath.Count > 0
-                && file.ForceRebuildAsInstance(parentUri, instancePath);
-            if (!parsedAsInstance) file.Rebuild();
-        }
-        else
-        {
-            parsedAsInstance = instancePath != null
-                && instancePath.Count > 0
-                && file.RebuildAsInstance(parentUri, instancePath);
-            if (!parsedAsInstance)
-            {
-                // A plain FILE node: parse the file unless it already shows
-                // exactly that for this text.
-                //
-                // The check lives HERE and not inside Rebuild(): Rebuild() is
-                // also the second pass of the full parse, whose whole purpose
-                // is to re-parse UNCHANGED text so forward references resolve.
-                // A "nothing changed" shortcut inside it silently broke that
-                // (measured: every forward reference stayed unresolved).
-                if (!file.IsSelectionApplied(InMemoryFile.PlainSelectionIdentity))
-                {
-                    file.Rebuild();
-                }
-            }
+            // A plain FILE node: always parse it.
+            file.Rebuild();
         }
         PushDiagnostics(project, uri);
 

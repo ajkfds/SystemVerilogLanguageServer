@@ -903,6 +903,20 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             current = next;
         }
 
+        // <b>The REQUESTED node is parsed unconditionally.</b>
+        //
+        // The click asks for this level, so it is re-parsed whether or not the
+        // node's stamp still looks current: "I clicked it and the tree did not
+        // change" is indistinguishable from a broken view. Deeper levels keep
+        // the stamp check (they were not asked for), but the walk still descends
+        // into them either way - see ParseInstanceItem, which returns without
+        // parsing while letting the descent continue.
+        //
+        // RequestReparse() is the existing "this node is stale" flag, so the
+        // parse path itself needs no special case: ParseInstanceItem already
+        // honours it and bypasses the stamp.
+        if (current is SystemVerilogCore.Data.VerilogItem requested) requested.RequestReparse();
+
         IReadOnlyList<IVerilogTreeNode> children = file.GetTreeNodeChildrenPublic(current);
 
         // The level just landed: let the client draw it. This is the push that

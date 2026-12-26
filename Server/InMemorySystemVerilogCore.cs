@@ -2413,11 +2413,28 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
                 if (recordedInstances.TryGetValue(name, out var recorded)) return recorded;
             }
 
-            // The builder's nodes do not carry the instance's own parse (it is
-            // filled on expansion), so a lookup that must answer "what did this
-            // instance parse to" also asks the instance cache - the same table
-            // GetInstancedBuildingBlock reads.
-            foreach (IVerilogTreeNode child in GetTreeNodeChildren(CreateTreeNode()))
+            // <b>The children are built WITHOUT taking the hierarchy lock.</b>
+            //
+            // This method runs from the PARSER (`BuildSymbols`), which already
+            // holds this file's `_buildLock`. The normal listing path takes the
+            // process-wide `_hierarchyUpdateSemaphore` and then reaches back into
+            // `_buildLock` (a listing parses instances), so taking the semaphore
+            // from here would complete a cycle:
+            //
+            //   listing : semaphore -> ParseInstanceItem -> _buildLock
+            //   parser  : _buildLock -> FindInstanceItem   -> semaphore
+            //
+            // Two threads doing that at once is an ABBA deadlock - the reported
+            // "Simulation Setup runs and never returns" (its row walks the whole
+            // design on the request thread, so it is the caller that parks).
+            //
+            // The fix is to run the SAME builder without the semaphore. It is
+            // safe here for a reason the listing path does not have: this thread
+            // already holds `_buildLock` for this file, so no other thread can be
+            // rebuilding its symbol tables while the builder reads them. The
+            // semaphore exists to serialise CONCURRENT listings, and there is no
+            // concurrent listing on this thread.
+            foreach (IVerilogTreeNode child in GetTreeNodeChildrenNoLock(CreateTreeNode()))
             {
                 if (!string.Equals(child.Name, name, StringComparison.Ordinal)) continue;
 
@@ -3741,8 +3758,53 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     internal IReadOnlyList<IVerilogTreeNode> GetTreeNodeChildrenFromCurrentParse(IVerilogTreeNode node)
         => GetTreeNodeChildren(node, parseIfNeeded: false);
 
+    /// <summary>
+    /// The children a node ALREADY has, read without taking the hierarchy lock.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>For callers that already hold a lock the hierarchy path also wants.</b>
+    /// <see cref="FindInstanceItem"/> is called from the parser, which runs under
+    /// this file's <c>_buildLock</c>; the normal listing takes
+    /// <c>_hierarchyUpdateSemaphore</c> and then reaches back into
+    /// <c>_buildLock</c> (a listing parses instances). Taking the semaphore from
+    /// the parser therefore completes a cycle:
+    /// </para>
+    /// <code>
+    /// listing : semaphore -> ParseInstanceItem -> _buildLock
+    /// parser  : _buildLock -> FindInstanceItem   -> semaphore   &lt;- deadlock
+    /// </code>
+    /// <para>
+    /// That is the reported "Simulation Setup runs and never returns": its row
+    /// walks the whole design on the request thread, so it is the caller that
+    /// ends up parked.
+    /// </para>
+    /// <para>
+    /// <b>Why a plain read is safe.</b> This does not build anything: it returns
+    /// the children the last build left in <c>item.Items</c>, which is a
+    /// concurrent dictionary. It cannot observe a half-built list, because a
+    /// build only ever adds to it under <c>_buildLock</c> - and the caller of
+    /// THIS method is the thread that holds that lock.
+    /// </para>
+    /// </remarks>
+    internal IReadOnlyList<IVerilogTreeNode> GetTreeNodeChildrenNoLock(IVerilogTreeNode node)
+        => BuildChildrenCore(node, parseIfNeeded: true, takeLock: false);
+
     private IReadOnlyList<IVerilogTreeNode> GetTreeNodeChildren(
         IVerilogTreeNode node, bool parseIfNeeded = true)
+        => BuildChildrenCore(node, parseIfNeeded, takeLock: true);
+
+    /// <summary>
+    /// The body of <see cref="GetTreeNodeChildren"/>, with the hierarchy lock
+    /// optional.
+    /// </summary>
+    /// <param name="takeLock">
+    /// False only for <see cref="GetTreeNodeChildrenNoLock"/>, i.e. a caller that
+    /// already holds this file's <c>_buildLock</c> - see the note there for why
+    /// that makes the semaphore unnecessary rather than unsafe.
+    /// </param>
+    private IReadOnlyList<IVerilogTreeNode> BuildChildrenCore(
+        IVerilogTreeNode node, bool parseIfNeeded, bool takeLock)
     {
         // The node IS an item of the project's tree (SystemVerilogCore.Data),
         // so its children are that item's Items - there is no second tree to
@@ -3775,11 +3837,18 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             // needs the files its own tree reaches, and those are promoted by
             // EnsureBuiltForResolve on the path that walks them.
 
+            if (!takeLock) return Update();
+
             lock (_hierarchyUpdateSemaphore)
             {
-                // A file lists its own building blocks; an instance lists the
-                // instantiations of the block it was parsed as (which the item
-                // parses on demand through its hook).
+                return Update();
+            }
+
+            // A file lists its own building blocks; an instance lists the
+            // instantiations of the block it was parsed as (which the item
+            // parses on demand through its hook).
+            IReadOnlyList<IVerilogTreeNode> Update()
+            {
                 string? buildingBlockName = item is SystemVerilogCore.Data.VerilogInstanceItem instance
                     ? instance.InstancedBuildingBlockName
                     : null;

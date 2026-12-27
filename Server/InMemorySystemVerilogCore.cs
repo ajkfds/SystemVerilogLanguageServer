@@ -1173,6 +1173,13 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             ? InMemoryFile.IgnoreReparseRequests()
             : null;
 
+        // <b>"Parse All Items" also bypasses the content cache - once per key.</b>
+        // The row means "re-parse it, do not trust what you have"; the per-key part
+        // is what keeps a fan-out from being parsed once per node (see
+        // ParseInstanceNode). Simulation Setup passes false, so it keeps using the
+        // cache, which is right: it is reading the design, not repairing it.
+        using IDisposable? fresh = parseAllItems ? InMemoryFile.BeginFreshParsePass() : null;
+
         int parsed = 0;
         LastWalkFileCount = 0;
         LastUnresolvedPassCount = 0;
@@ -3688,6 +3695,53 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     }
 
     /// <summary>
+    /// The content keys already parsed in the CURRENT "Parse All Items" pass, or
+    /// null when this pass does not re-parse.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why a pass-scoped set is needed at all.</b> "Parse All Items" means
+    /// "re-parse, do not trust the stamps" - so the content CACHE must not answer
+    /// for it (the user reached for this row precisely because they believe the
+    /// cached result is wrong). But a design is a fan-out: one module instantiated
+    /// from twenty places has twenty nodes with the SAME content key, and
+    /// re-parsing it twenty times is the super-linear cost that made walks take
+    /// minutes.
+    /// </para>
+    /// <para>
+    /// So the cache is bypassed ONCE per key per pass: the first node with a key
+    /// parses, and the rest of that pass reuse that fresh result. That is the
+    /// difference between "the cache is stale, parse it again" (what the row asks
+    /// for) and "parse the same text twenty times" (what it does not).
+    /// </para>
+    /// <para>
+    /// <b>Not <see cref="AsyncLocal{T}"/>.</b> The file walks run in parallel
+    /// (<c>Parallel.For</c>), and an AsyncLocal set on the walk's thread does not
+    /// flow into the pool threads that run the workers - the set would silently be
+    /// null exactly where it is needed. A plain field with an explicit
+    /// begin/end is correct here because only ONE whole-design pass runs at a
+    /// time: <see cref="WalkAllHierarchiesToLeaves"/> is synchronous and the
+    /// callers already serialise it.
+    /// </para>
+    /// </remarks>
+    private static System.Collections.Concurrent.ConcurrentDictionary<string, byte>? _freshlyParsedThisPass;
+
+    /// <summary>
+    /// Starts a pass in which the content cache is bypassed once per key.
+    /// Returns a scope that ends it.
+    /// </summary>
+    internal static IDisposable BeginFreshParsePass()
+    {
+        _freshlyParsedThisPass = new(StringComparer.Ordinal);
+        return new FreshParseScope();
+    }
+
+    private sealed class FreshParseScope : IDisposable
+    {
+        public void Dispose() => _freshlyParsedThisPass = null;
+    }
+
+    /// <summary>
     /// Marks this file and every item below it as needing a re-parse.
     /// </summary>
     /// <remarks>
@@ -4242,7 +4296,29 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         //
         // IsInstanceParseFresh compares the cached parse's TEXT with the file's,
         // so a cache entry that predates an edit is not reused.
-        if (((SystemVerilogCore.Documents.IVerilogSourceFile)source)
+        // <b>"Parse All Items" bypasses the cache ONCE PER KEY, not once per
+        // node.</b>
+        //
+        // The row exists because the user believes the cached result is wrong, so
+        // answering from the cache would defeat it. But a design is a fan-out: one
+        // module instantiated from twenty places has twenty nodes with the same
+        // key, and re-parsing it twenty times is the super-linear cost that made
+        // whole-design walks take minutes.
+        //
+        // So the first node with a key parses and the rest of THAT PASS reuse the
+        // fresh result. The set is per pass, so the next pass parses again - this
+        // is "re-parse it", not "never parse it".
+        bool bypassCache = false;
+        if (_freshlyParsedThisPass is { } freshlyParsed)
+        {
+            // TryAdd is the atomic claim: the first node with this key parses,
+            // every other one this pass falls through to the cache below (which
+            // now holds the fresh result).
+            bypassCache = freshlyParsed.TryAdd(key, 0);
+        }
+
+        if (!bypassCache
+            && ((SystemVerilogCore.Documents.IVerilogSourceFile)source)
                 .GetInstancedParsedDocument(key) is SystemVerilogCore.Verilog.ParsedDocument cached
             && IsInstanceParseFresh(cached, source))
         {
@@ -4693,7 +4769,16 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
         // item again" and "stop looking below it" are different answers: the
         // children may still need work, so the caller continues into them with
         // whatever result the node already holds.
-        if (!instance.ReparseRequested && IsInstanceParseCurrent(instance, source)) return;
+        // <b>Not for "Parse All Items": that row refuses to trust the stamp.</b>
+        // The check below is the stamp's verdict ("the text has not moved since I
+        // parsed this"), which is exactly what the row disbelieves - so it must
+        // fall through to the refresh below instead of returning here. Without
+        // this the row did NOTHING on a design whose stamps were all current:
+        // every node returned at this line, no parse ran, and the parse log
+        // stayed empty.
+        if (!IgnoreReparseRequest
+            && !instance.ReparseRequested
+            && IsInstanceParseCurrent(instance, source)) return;
 
         // "Parse All Items" asks for every ITEM to be brought up to date, which
         // this item already is - so the per-item verdict above still holds.

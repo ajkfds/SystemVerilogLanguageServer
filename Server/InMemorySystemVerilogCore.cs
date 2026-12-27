@@ -4021,6 +4021,21 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             // needs the files its own tree reaches, and those are promoted by
             // EnsureBuiltForResolve on the path that walks them.
 
+            // <b>The PARSE happens OUTSIDE the lock.</b>
+            //
+            // The semaphore exists to serialise the tree MUTATION
+            // (`VerilogTreeUpdater.Update` swaps `Data.Item.Items`), not the
+            // parse. Holding it across `ParseInstanceItem` made every instance
+            // parse in the process sequential - the reason "1 ms per parse but
+            // only a few dozen per second" - and it is one half of the
+            // semaphore/`_buildLock` deadlock that used to hang Simulation Setup.
+            //
+            // So the parse runs first, unlocked, and only the update is
+            // serialised. The parse itself is already safe to run concurrently:
+            // it is keyed by (file, module, overrides) with its own cache, and
+            // the children list is now lock-guarded (see VerilogItemList).
+            if (parseIfNeeded) item.ParseIfNeeded?.Invoke(item);
+
             if (!takeLock) return Update();
 
             lock (_hierarchyUpdateSemaphore)
@@ -4050,7 +4065,10 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
                     new SystemVerilogCore.Data.VerilogItemFactory(
                         project, ParseInstanceItem, presentationChanged),
                     buildingBlockName,
-                    parseIfNeeded);
+                    // Already parsed above, OUTSIDE the lock. Asking the updater
+                    // to parse again would put it back inside the semaphore,
+                    // which is exactly what this change removes.
+                    parseIfNeeded: false);
             }
         }
         catch (OperationCanceledException)

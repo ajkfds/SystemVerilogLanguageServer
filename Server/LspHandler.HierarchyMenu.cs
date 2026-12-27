@@ -492,14 +492,34 @@ public sealed partial class LspHandler
             InMemorySystemVerilogCore.HierarchyAnalysisReport report =
                 AnalyzeHierarchyFor(file, null, parseAllItems: true);
 
-            return "Parsed " + report.ParsedInstanceCount
-                + " instance(s) to the leaves, ignoring re-parse requests."
-                + System.Environment.NewLine
-                + "Every item in the hierarchy now describes the current text.";
+            // <b>The result goes to the Parse Log, not to a document.</b> The row
+            // used to answer with text the client opened as an untitled editor,
+            // which left a tab showing a one-line summary instead of the file the
+            // user was working on. A parse RESULT belongs in the log pane, which
+            // already carries the per-parse lines this walk produced.
+            SystemVerilogCore.Global.AppendLog(
+                "Parse All Items: " + report.ParsedInstanceCount + " instance(s), "
+                    + report.VisitedFileCount + " file(s) visited"
+                    + (report.WasCancelled ? ", CANCELLED" : string.Empty)
+                    + (report.WasTruncated ? ", TRUNCATED at the depth cap" : string.Empty)
+                    + (report.UnresolvedNames.Count == 0
+                        ? ", nothing unresolved"
+                        : ", " + report.UnresolvedNames.Count + " unresolved"),
+                report.WasCancelled || report.WasTruncated
+                    ? SystemVerilogCore.LogColor.Warning
+                    : SystemVerilogCore.LogColor.Info);
+
+            // No text: the log line above is the result, and a multi-line body
+            // here would only make the client open a document for it again (see
+            // hierarchy.js). Returning null means "this row has nothing to show
+            // besides what it already reported".
+            return null;
         }
         catch (Exception ex)
         {
-            return "Parse All Items failed: " + ex.Message;
+            SystemVerilogCore.Global.AppendLog(
+                "Parse All Items failed: " + ex.Message, SystemVerilogCore.LogColor.Error);
+            return null;
         }
     }
 

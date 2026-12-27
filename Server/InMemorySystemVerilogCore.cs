@@ -966,7 +966,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         bool yieldToForeground = true,
         HashSet<string>? ancestors = null,
         int depth = 0,
-        HashSet<string>? descendedContent = null)
+        System.Collections.Concurrent.ConcurrentDictionary<string, byte>? descendedContent = null)
     {
         token.ThrowIfCancellationRequested();
 
@@ -980,7 +980,9 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         // must not treat that list as complete.
         if (depth >= MaxWalkDepth)
         {
-            LastWalkTruncated = true;
+            // Written from parallel file walks, so it is set atomically: a lost
+            // update here would report a truncated walk as complete.
+            System.Threading.Volatile.Write(ref _lastWalkTruncated, true);
             return;
         }
 
@@ -1034,7 +1036,13 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// the counts instead, and
     /// <c>HierarchyAnalysisResult.WasTruncated</c> carries it to the host.
     /// </remarks>
-    internal bool LastWalkTruncated { get; private set; }
+    internal bool LastWalkTruncated
+    {
+        get => System.Threading.Volatile.Read(ref _lastWalkTruncated);
+        private set => System.Threading.Volatile.Write(ref _lastWalkTruncated, value);
+    }
+
+    private bool _lastWalkTruncated;
 
     /// <summary>
     /// The identity a walk uses to recognise "this node again" on the current
@@ -1058,7 +1066,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     private void WalkBelowCore(
         InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token,
         bool yieldToForeground, HashSet<string> ancestors, int depth,
-        HashSet<string>? descendedContent = null)
+        System.Collections.Concurrent.ConcurrentDictionary<string, byte>? descendedContent = null)
     {
         // Before the expensive part (the instance parse inside the builder).
         // A client request that is waiting for the tree semaphore gets it first,
@@ -1097,7 +1105,10 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         if (descendedContent != null)
         {
             string contentKey = WalkNodeIdentity(node);
-            if (!descendedContent.Add(contentKey)) return;
+            // TryAdd is the atomic "claim this content": a concurrent walk of
+            // another file that reached the same module loses the race and skips,
+            // which is exactly right - the work is identical.
+            if (!descendedContent.TryAdd(contentKey, 0)) return;
         }
 
         foreach (IVerilogTreeNode child in children)
@@ -1176,20 +1187,61 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         // One "already descended" set for the WHOLE pass: a fan-out's twenty
         // instances share one module parse, so the subtree below them is walked
         // once instead of twenty times (see WalkBelowCore).
-        HashSet<string> descendedContent = new(StringComparer.Ordinal);
+        // Concurrent, because the files below are walked in parallel and two of
+        // them can reach the same content (a fan-out spanning files). A HashSet
+        // would corrupt itself under that.
+        System.Collections.Concurrent.ConcurrentDictionary<string, byte> descendedContent
+            = new(StringComparer.Ordinal);
 
         if (first != null)
         {
             parsed += WalkFileToLeaves(first, cancellationToken, descendedContent);
         }
 
+        // <b>The other files are walked IN PARALLEL.</b>
+        //
+        // Each file's walk touches its own buffer, symbol tables and
+        // `_buildLock`; the two things it shares are already safe - the project
+        // name spaces (`RegisterNameSpace`, which takes a reader/writer lock) and
+        // the children list (see VerilogItemList). The instance PARSE no longer
+        // runs under the hierarchy semaphore, so it no longer serialises the
+        // design either.
+        //
+        // `first` is walked on its own, BEFORE the parallel part, because the
+        // caller asked about it: its subtree must be complete even if the token is
+        // cancelled later.
+        //
+        // `descendedContent` is shared on purpose (a fan-out reached from two
+        // different files is the same work) and is therefore concurrent.
+        List<InMemoryFile> others = new();
         foreach (InMemoryProject project in projects)
         {
             foreach (InMemoryFile file in project.FilesInternal)
             {
-                cancellationToken.ThrowIfCancellationRequested();
                 if (ReferenceEquals(file, first)) continue;
-                parsed += WalkFileToLeaves(file, cancellationToken, descendedContent);
+                others.Add(file);
+            }
+        }
+
+        if (others.Count > 0)
+        {
+            int workerCount = Math.Min(others.Count, Math.Max(1, Environment.ProcessorCount));
+            try
+            {
+                Parallel.For(
+                    0, others.Count,
+                    new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = workerCount,
+                        CancellationToken = cancellationToken,
+                    },
+                    i => Interlocked.Add(ref parsed,
+                        WalkFileToLeaves(others[i], cancellationToken, descendedContent)));
+            }
+            catch (OperationCanceledException)
+            {
+                // The caller gave up. Whatever was walked stays walked, which is
+                // the state a sequential pass would have left too.
             }
         }
 
@@ -1323,7 +1375,13 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// walked everything from one that walked nothing. This is the observable
     /// that can.
     /// </remarks>
-    internal int LastWalkFileCount { get; private set; }
+    internal int LastWalkFileCount
+    {
+        get => System.Threading.Volatile.Read(ref _lastWalkFileCount);
+        private set => System.Threading.Volatile.Write(ref _lastWalkFileCount, value);
+    }
+
+    private int _lastWalkFileCount;
 
     /// <summary>
     /// How many upward re-parse passes the last whole-design walk needed (for
@@ -1598,7 +1656,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// </remarks>
     private int WalkFileToLeaves(
         InMemoryFile file, System.Threading.CancellationToken cancellationToken,
-        HashSet<string>? descendedContent = null)
+        System.Collections.Concurrent.ConcurrentDictionary<string, byte>? descendedContent = null)
     {
         // <b>The file is always walked.</b> There used to be a whole-file skip
         // here (`IsInstanceTreeCurrent` = "this file was walked to its leaves for
@@ -1614,7 +1672,8 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         //
         // Skipping per item keeps the descent (see ParseInstanceItem, which
         // returns without parsing but lets the walk continue into the children).
-        LastWalkFileCount++;
+        // Incremented from parallel file walks (see WalkAllHierarchiesToLeaves).
+        System.Threading.Interlocked.Increment(ref _lastWalkFileCount);
 
         // The file's own bodies first: an index parse registered the block names
         // and skipped them, so there is nothing below to walk yet.

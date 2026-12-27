@@ -965,7 +965,8 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token,
         bool yieldToForeground = true,
         HashSet<string>? ancestors = null,
-        int depth = 0)
+        int depth = 0,
+        HashSet<string>? descendedContent = null)
     {
         token.ThrowIfCancellationRequested();
 
@@ -988,10 +989,12 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         // in the finally so siblings are unaffected.
         ancestors ??= new HashSet<string>(StringComparer.Ordinal);
         string identity = WalkNodeIdentity(node);
+
         if (!ancestors.Add(identity)) return;
         try
         {
-            WalkBelowCore(file, node, token, yieldToForeground, ancestors, depth);
+            WalkBelowCore(file, node, token, yieldToForeground, ancestors, depth,
+                descendedContent);
         }
         finally
         {
@@ -1054,7 +1057,8 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// </summary>
     private void WalkBelowCore(
         InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token,
-        bool yieldToForeground, HashSet<string> ancestors, int depth)
+        bool yieldToForeground, HashSet<string> ancestors, int depth,
+        HashSet<string>? descendedContent = null)
     {
         // Before the expensive part (the instance parse inside the builder).
         // A client request that is waiting for the tree semaphore gets it first,
@@ -1076,6 +1080,26 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             item.NotifyPresentationChanged();
         }
 
+        // <b>Stop re-descending content this pass already descended.</b>
+        //
+        // A fan-out instantiates ONE module from twenty places, and each of those
+        // nodes expands to the same subtree - because the subtree comes from the
+        // module's parse, which is shared. Walking it twenty times re-asks the
+        // builder twenty times for an answer it has already produced.
+        //
+        // The flag is set AFTER the children were listed and the announcement
+        // made, so the level the user is looking at is still drawn on every visit;
+        // what is skipped is the descent BELOW it. The node's own re-parse flag was
+        // also already cleared by the parse above, so a later visit is not needed
+        // for correctness - which is why this cannot repeat the bug the earlier
+        // content-keyed attempt had (that one skipped the NODE and left its flag
+        // set).
+        if (descendedContent != null)
+        {
+            string contentKey = WalkNodeIdentity(node);
+            if (!descendedContent.Add(contentKey)) return;
+        }
+
         foreach (IVerilogTreeNode child in children)
         {
             token.ThrowIfCancellationRequested();
@@ -1088,7 +1112,8 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             {
                 continue;
             }
-            WalkBelow(file, child, token, yieldToForeground, ancestors, depth + 1);
+            WalkBelow(file, child, token, yieldToForeground, ancestors, depth + 1,
+                descendedContent);
         }
     }
 
@@ -1148,9 +1173,14 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         // every project. The instance tree of one file can reach another
         // project's files through `// @project`, so walking all of them is what
         // makes the answer complete rather than "complete for one folder".
+        // One "already descended" set for the WHOLE pass: a fan-out's twenty
+        // instances share one module parse, so the subtree below them is walked
+        // once instead of twenty times (see WalkBelowCore).
+        HashSet<string> descendedContent = new(StringComparer.Ordinal);
+
         if (first != null)
         {
-            parsed += WalkFileToLeaves(first, cancellationToken);
+            parsed += WalkFileToLeaves(first, cancellationToken, descendedContent);
         }
 
         foreach (InMemoryProject project in projects)
@@ -1159,7 +1189,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (ReferenceEquals(file, first)) continue;
-                parsed += WalkFileToLeaves(file, cancellationToken);
+                parsed += WalkFileToLeaves(file, cancellationToken, descendedContent);
             }
         }
 
@@ -1566,7 +1596,9 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// bodies are not needed to find the files a simulator compiles - so it is
     /// left at its index parse instead of being parsed for nothing.
     /// </remarks>
-    private int WalkFileToLeaves(InMemoryFile file, System.Threading.CancellationToken cancellationToken)
+    private int WalkFileToLeaves(
+        InMemoryFile file, System.Threading.CancellationToken cancellationToken,
+        HashSet<string>? descendedContent = null)
     {
         // <b>The file is always walked.</b> There used to be a whole-file skip
         // here (`IsInstanceTreeCurrent` = "this file was walked to its leaves for
@@ -1608,7 +1640,8 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
 
             // yieldToForeground: false - this call IS the request the user is
             // waiting for, so there is no foreground to yield to.
-            WalkBelow(file, child, cancellationToken, yieldToForeground: false);
+            WalkBelow(file, child, cancellationToken, yieldToForeground: false,
+                descendedContent: descendedContent);
             parsed++;
         }
 

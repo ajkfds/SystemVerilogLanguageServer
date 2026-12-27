@@ -1139,6 +1139,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
 
         int parsed = 0;
         LastWalkFileCount = 0;
+        LastUnresolvedPassCount = 0;
         // Cleared per walk: the flag describes THIS pass, and a previous pass
         // that hit the cap must not make a complete one look truncated.
         LastWalkTruncated = false;
@@ -1162,7 +1163,8 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             }
         }
 
-        ReparseUnresolved(projects, cancellationToken);
+        ReparseUnresolved(projects, cancellationToken,
+            pass => LastUnresolvedPassCount = pass);
         return parsed;
     }
 
@@ -1294,6 +1296,19 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     internal int LastWalkFileCount { get; private set; }
 
     /// <summary>
+    /// How many upward re-parse passes the last whole-design walk needed (for
+    /// the tests that pin the dependency ordering).
+    /// </summary>
+    /// <remarks>
+    /// <b>This is the observable for "did the ordering work".</b> A design whose
+    /// files are registered in reverse dependency order converges in ONE pass
+    /// when the pass is ordered deepest-first, and needed more when it was not -
+    /// and the end state (no unfound names) is identical either way, so counting
+    /// the passes is the only way to tell the two apart.
+    /// </remarks>
+    internal int LastUnresolvedPassCount { get; private set; }
+
+    /// <summary>
     /// Re-parses every file that still reports an unresolved instantiation, so
     /// the answer describes the design rather than the order it was parsed in.
     /// </summary>
@@ -1321,7 +1336,8 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// </para>
     /// </remarks>
     private static void ReparseUnresolved(
-        IReadOnlyList<InMemoryProject> projects, System.Threading.CancellationToken cancellationToken)
+        IReadOnlyList<InMemoryProject> projects, System.Threading.CancellationToken cancellationToken,
+        Action<int>? onPass = null)
     {
         // <b>Iterated to a fixpoint.</b> One pass is not always enough: a file
         // that reported an unresolved name can itself be the dependency another
@@ -1336,7 +1352,25 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         // the normal exit) or after MaxUnresolvedPasses.
         for (int pass = 0; pass < MaxUnresolvedPasses; pass++)
         {
-            int reparseCount = 0;
+            // <b>Re-parse in DEPENDENCY order, deepest first.</b>
+            //
+            // The order is the whole point. This pass used to walk the files in
+            // dictionary order, so a file could be re-parsed BEFORE the file that
+            // declares what it was waiting for - and its unfound list survived,
+            // which is what forced another pass. Measured on a reversed chain:
+            // one pass left the head still reporting its dependency.
+            //
+            // Sorting by "how far down the design a file sits" fixes that in one
+            // sweep: a file's dependencies are ALWAYS shallower than the file
+            // itself (an instantiation goes from a file to the file it
+            // instantiates), so processing deepest-first means every dependency
+            // has already been re-parsed and registered by the time a dependent
+            // is looked at.
+            //
+            // The cap stays: a design that references a genuinely missing module
+            // never stops reporting it, so the loop still needs the
+            // "nothing changed" exit and MaxUnresolvedPasses as a backstop.
+            List<InMemoryFile> candidates = new();
             foreach (InMemoryProject project in projects)
             {
                 foreach (InMemoryFile file in project.FilesInternal)
@@ -1349,17 +1383,167 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
                     if (parsed == null) continue;
                     if (parsed.UnfoundModules.Count == 0) continue;
 
-                    // A full parse of the current text: this is what replaces the
-                    // parse result (and with it the stale unfound list).
-                    file.Rebuild();
-                    reparseCount++;
+                    candidates.Add(file);
                 }
             }
+            if (candidates.Count == 0) return;   // nothing left: the normal exit
+            onPass?.Invoke(pass + 1);
 
-            // Nothing changed, so another pass would change nothing either.
-            if (reparseCount == 0) return;
+            // <b>Stop when the pass stops IMPROVING, not when it stops working.</b>
+            //
+            // The exit above only fires when nothing is unfound any more. A file
+            // that references a module NOTHING declares stays unfound forever, so
+            // that exit never fires and the loop ran the full 4 passes re-parsing
+            // it - measured: one missing module = 4 passes, 4 parses of the same
+            // text, and the same answer every time.
+            //
+            // Comparing the unfound COUNT is what separates the two: a pass that
+            // resolves something lowers it, a pass over a genuinely missing name
+            // leaves it unchanged. So an unchanged count means further passes
+            // would only repeat the work.
+            //
+            // The count is total, not per file: a pass can move a name from one
+            // file's list to another's (a dependency that resolves in one place
+            // can expose a new unresolved name behind it), and that IS progress.
+            int unfoundBefore = TotalUnfound(candidates);
+
+            // Deepest first. The depth is computed per pass because a re-parse
+            // can change what a file instantiates (a `generate if` branch), which
+            // changes the graph the next pass has to order.
+            Dictionary<InMemoryFile, int> depth = ComputeDependencyDepths(projects, cancellationToken);
+            candidates.Sort((a, b) => DepthOf(depth, b).CompareTo(DepthOf(depth, a)));
+
+            foreach (InMemoryFile file in candidates)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // A full parse of the current text: this is what replaces the
+                // parse result (and with it the stale unfound list).
+                file.Rebuild();
+            }
+
+            // Nothing was resolved, so another pass would re-parse the same files
+            // for the same answer (see the note above unfoundBefore).
+            if (TotalUnfound(candidates) >= unfoundBefore) return;
         }
     }
+
+    /// <summary>
+    /// The unresolved names across <paramref name="files"/>, counted once per
+    /// (file, name) pair.
+    /// </summary>
+    /// <remarks>
+    /// Read through <c>PeekParsedDocument</c>: asking for the parse result builds
+    /// the file, and this must not start parses of its own.
+    /// </remarks>
+    private static int TotalUnfound(IReadOnlyList<InMemoryFile> files)
+    {
+        int total = 0;
+        foreach (InMemoryFile file in files)
+        {
+            total += file.PeekParsedDocument?.UnfoundModules.Count ?? 0;
+        }
+        return total;
+    }
+
+    /// <summary>
+    /// How deep each file sits in the instantiation graph: 0 for a file that
+    /// instantiates nothing, 1 + the deepest thing it instantiates otherwise.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>What "deep" means here.</b> A file that instantiates a module declared
+    /// in another file DEPENDS on that file, so the dependency is one level
+    /// shallower. Re-parsing deepest-first therefore re-parses a dependency
+    /// before anything that needs it.
+    /// </para>
+    /// <para>
+    /// <b>Cycles.</b> A design can instantiate in a loop (<c>a -&gt; b -&gt; a</c>),
+    /// so there is no true topological order. The walk marks the files on the
+    /// current path and treats a repeat as depth 0 rather than recursing: the
+    /// result is an approximation for cyclic designs, which is all that is
+    /// needed - the fixpoint loop still converges, it just may take an extra
+    /// pass there.
+    /// </para>
+    /// <para>
+    /// <b>Unresolved names are skipped.</b> A name that does not resolve has no
+    /// file to point at, so it cannot contribute a depth. That is correct: the
+    /// whole reason it is in the list is that nothing declares it yet.
+    /// </para>
+    /// </remarks>
+    private static Dictionary<InMemoryFile, int> ComputeDependencyDepths(
+        IReadOnlyList<InMemoryProject> projects,
+        System.Threading.CancellationToken cancellationToken)
+    {
+        // Resolve a name to the file that declares it, across every project: an
+        // instantiation can name another workspace through `// @project`.
+        Dictionary<string, InMemoryFile> declaredBy = new(StringComparer.Ordinal);
+        foreach (InMemoryProject project in projects)
+        {
+            foreach (InMemoryFile file in project.FilesInternal)
+            {
+                SystemVerilogCore.Verilog.ParsedDocument? parsed = file.PeekParsedDocument;
+                if (parsed?.Root == null) continue;
+                foreach (SystemVerilogCore.Verilog.BuildingBlocks.BuildingBlock block
+                         in parsed.Root.BuildingBlocks.Values)
+                {
+                    if (string.IsNullOrEmpty(block.Name)) continue;
+                    declaredBy.TryAdd(block.Name, file);
+                }
+            }
+        }
+
+        Dictionary<InMemoryFile, int> depth = new();
+        HashSet<InMemoryFile> onPath = new();
+
+        int DepthOfFile(InMemoryFile file)
+        {
+            if (depth.TryGetValue(file, out int known)) return known;
+            // On the current path: a cycle. Answer 0 rather than recursing.
+            if (!onPath.Add(file)) return 0;
+
+            int deepest = 0;
+            try
+            {
+                SystemVerilogCore.Verilog.ParsedDocument? parsed = file.PeekParsedDocument;
+                if (parsed?.Root != null)
+                {
+                    foreach (SystemVerilogCore.Verilog.BuildingBlocks.BuildingBlock block
+                             in parsed.Root.BuildingBlocks.Values)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        foreach (SystemVerilogCore.Verilog.Items.IBuildingBlockInstantiation inst
+                                 in block.GetBuildingBlockInstantiations())
+                        {
+                            string? name = inst.SourceName;
+                            if (string.IsNullOrEmpty(name)) continue;
+                            if (!declaredBy.TryGetValue(name, out InMemoryFile? target)) continue;
+                            if (ReferenceEquals(target, file)) continue;   // self-instance
+                            int candidate = DepthOfFile(target) + 1;
+                            if (candidate > deepest) deepest = candidate;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                onPath.Remove(file);
+            }
+
+            depth[file] = deepest;
+            return deepest;
+        }
+
+        foreach (InMemoryProject project in projects)
+        {
+            foreach (InMemoryFile file in project.FilesInternal) DepthOfFile(file);
+        }
+        return depth;
+    }
+
+    /// <summary>The recorded depth, or 0 for a file the walk did not reach.</summary>
+    private static int DepthOf(Dictionary<InMemoryFile, int> depth, InMemoryFile file)
+        => depth.TryGetValue(file, out int value) ? value : 0;
 
     /// <summary>
     /// How many times <see cref="ReparseUnresolved"/> may re-parse before giving

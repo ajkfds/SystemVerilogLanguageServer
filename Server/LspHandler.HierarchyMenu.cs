@@ -56,6 +56,8 @@ public sealed partial class LspHandler
             File = file,
             NodeLabel = ReadString(parameters, "label"),
             InstancePath = instancePath,
+            ParentUri = ReadString(parameters, "parentUri"),
+            InstancePathSegments = ReadInstancePathSegments(parameters),
             WorkspaceRelativePath = ReadString(parameters, "relativePath"),
             FsPath = ReadString(parameters, "fsPath"),
             DirPath = ResolveMenuDirPath(
@@ -138,6 +140,8 @@ public sealed partial class LspHandler
             File = file,
             NodeLabel = label,
             InstancePath = instancePath,
+            ParentUri = ReadString(parameters, "parentUri"),
+            InstancePathSegments = ReadInstancePathSegments(parameters),
             WorkspaceRelativePath = relativePath,
             FsPath = fsPath,
             DirPath = ResolveMenuDirPath(kind, fsPath),
@@ -259,36 +263,81 @@ public sealed partial class LspHandler
         SystemVerilogCore.Documents.IVerilogSourceFile? file = context.File;
         if (file == null) return null;
 
-        // ---- parse the whole hierarchy first ----------------------------
+        // ---- parse the SELECTED subtree, and nothing else -------------------
         // The collector walks the INSTANCE tree, and an instance node only has a
-        // parse result once it has been expanded: a node nobody clicked is empty,
-        // so everything below it would be missing from the compile list - a
-        // silently short answer, which is worse than a slow one.
+        // parse result once it has been expanded, so the levels below the
+        // selection have to be parsed before the list is collected.
         //
-        // So the hierarchy is parsed down to the LEAVES, synchronously, before
-        // the collector runs. This is the row the user invoked, so blocking here
-        // is the honest behaviour: the answer describes the whole design or it
-        // does not describe it.
+        // <b>The selection is the scope.</b> This used to run the whole-design
+        // walk, which parsed every other file of the workspace and every
+        // unresolved reference before the collector even started - the reported
+        // "Simulation Setup parses designs other than the selected one". What the
+        // row needs is the subtree under the node the user right-clicked; the
+        // workspace INDEX (already built) is what resolves the chain and lists
+        // the levels, so nothing is re-scanned.
         //
         // The background walk is NOT a substitute (StartHierarchyWalk): it is
-        // speculative, it is cancellable, it yields to foreground requests, and
-        // it returns immediately - none of which is compatible with "collect the
-        // complete list".
+        // speculative, cancellable, yields to foreground requests and returns
+        // immediately - none of which is compatible with "collect a complete
+        // list for this node".
         InMemoryFile? memFile = file as InMemoryFile;
         if (memFile != null)
         {
             try
             {
-                // Through the same entry point a host's contributed row uses, so
-                // the standard row and a wrapper's row run ONE walk (see
-                // AnalyzeHierarchyFor).
-                InMemorySystemVerilogCore.HierarchyAnalysisReport report =
-                    AnalyzeHierarchyFor(memFile, null, parseAllItems: false);
+                // <b>The workspace index has to be there before the chain is
+                // resolved.</b> It is what says which module lives in which
+                // file, so walking a selection before the scan / index pass has
+                // finished finds nothing below it and the compile list comes
+                // back with just the top file. The wait is bounded (see
+                // AnalysisReadinessTimeout): past it the row answers with what
+                // it has and says the answer may be short.
+                bool settled = WaitForWorkspaceReady(
+                    AnalysisReadinessTimeout, System.Threading.CancellationToken.None);
+
+                int parsed = _core.WalkHierarchyAt(
+                    memFile,
+                    context.InstancePathSegments,
+                    System.Threading.CancellationToken.None,
+                    parseAllItems: false,
+                    out string? message);
+
+                if (!settled)
+                {
+                    SystemVerilogCore.Global.AppendLog(
+                        "simulation setup: the workspace was still being prepared, so the list may be short",
+                        SystemVerilogCore.LogColor.Warning);
+                }
+
+                if (parsed < 0)
+                {
+                    // <b>No answer, and the reason said out loud.</b> Falling
+                    // back to the whole design would parse what the user did not
+                    // select and answer a different question.
+                    SystemVerilogCore.Global.AppendLog(
+                        "simulation setup: " + (message ?? "the selected node could not be resolved"),
+                        SystemVerilogCore.LogColor.Warning);
+                    ShowUserMessage(
+                        "Simulation Setup: " + (message ?? "the selected node could not be resolved"),
+                        warning: true);
+                    return null;
+                }
 
                 SystemVerilogCore.Global.AppendLog(
-                    "simulation setup: parsed " + report.ParsedInstanceCount
-                        + " instance(s) to the leaves for " + memFile.Id,
+                    "simulation setup: parsed " + parsed
+                        + " instance(s) below the selection in " + memFile.Id,
                     SystemVerilogCore.LogColor.Debug);
+
+                if (_core.LastWalkTruncated)
+                {
+                    // The list below cannot be complete: say so instead of
+                    // presenting it as the answer (the collector refuses to
+                    // return a setup when it can see the walk was cut, but this
+                    // is the walk's own fact and is worth reporting either way).
+                    SystemVerilogCore.Global.AppendLog(
+                        "simulation setup: the walk hit its depth cap, so the list below may be short",
+                        SystemVerilogCore.LogColor.Warning);
+                }
             }
             catch (Exception ex)
             {
@@ -302,7 +351,12 @@ public sealed partial class LspHandler
 
         SystemVerilogCore.Verilog.ParsedDocument? parsedDocument =
             file.VerilogParsedResult as SystemVerilogCore.Verilog.ParsedDocument;
-        if (parsedDocument?.Root == null) return null;
+        if (parsedDocument?.Root == null)
+        {
+            ReportSetupRefusal(
+                "the file has no parse result yet, so there is nothing to collect");
+            return null;
+        }
 
         // Pick the building block this node represents: the instance's own
         // module when known, otherwise the first non-class block (the same rule
@@ -322,20 +376,37 @@ public sealed partial class LspHandler
                 break;
             }
         }
-        if (buildingBlockName == null) return null;
+        if (buildingBlockName == null)
+        {
+            ReportSetupRefusal("the node is not a module / interface, so it has no compile list");
+            return null;
+        }
 
         SystemVerilogCore.Data.SimulationSetup? setup;
         try
         {
-            setup = SystemVerilogCore.Data.SimulationSetup.Create(file, buildingBlockName);
+            setup = SystemVerilogCore.Data.SimulationSetup.Create(
+                file, buildingBlockName, out SystemVerilogCore.Data.SimulationSetup? incomplete);
+
+            if (setup == null)
+            {
+                // <b>The refusal carries the reason.</b> "Could not be collected"
+                // tells the user nothing; the collector knows which instance's
+                // parameter-applied parse was missing, or that the walk was cut,
+                // and that is what makes the answer actionable.
+                ReportSetupRefusal(
+                    DescribeIncomplete(incomplete)
+                    ?? "the compile list could not be collected for this node");
+                return null;
+            }
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             // A collection failure must not take the menu down; the row reports
-            // itself as uncollectable instead.
+            // itself as uncollectable, and why.
+            ReportSetupRefusal("collecting the compile list failed: " + ex.Message);
             return null;
         }
-        if (setup == null) return null;
 
         // One SECTION per project. The setup is one compile, but each project
         // has its own root, its own include paths and its own unresolved names,
@@ -348,6 +419,32 @@ public sealed partial class LspHandler
             AppendProjectSection(sb, perProject, ReferenceEquals(perProject, setup));
         }
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Reports that the Simulation Setup row has no answer, with the reason.
+    /// </summary>
+    /// <remarks>
+    /// <b>A row that returns nothing is indistinguishable from a broken row.</b>
+    /// Both the Parse Log and a status message carry the reason, so the user
+    /// learns whether the node was stale, the parse was missing, or the walk was
+    /// cut short - instead of the menu silently doing nothing.
+    /// </remarks>
+    private void ReportSetupRefusal(string reason)
+    {
+        SystemVerilogCore.Global.AppendLog(
+            "simulation setup: " + reason, SystemVerilogCore.LogColor.Warning);
+        ShowUserMessage("Simulation Setup: " + reason, warning: true);
+    }
+
+    /// <summary>
+    /// The reasons a collection could not be completed, as one line, or null when
+    /// the partial setup carries none.
+    /// </summary>
+    private static string? DescribeIncomplete(SystemVerilogCore.Data.SimulationSetup? incomplete)
+    {
+        if (incomplete == null || incomplete.IncompleteReasons.Count == 0) return null;
+        return string.Join("; ", incomplete.IncompleteReasons);
     }
 
     /// <summary>
@@ -486,26 +583,40 @@ public sealed partial class LspHandler
     private string? ParseAllHierarchyItems(
         SystemVerilogCore.Menus.NavigateNodeMenuContext context)
     {
+        // <b>The row is scoped to the node it was invoked on.</b> It used to run
+        // the whole-design walk, which after the selected file went on to every
+        // unrelated file and every unresolved reference - the reported "it
+        // explored files that have nothing to do with the selection". The
+        // workspace index is still what resolves the chain; what is gone is the
+        // whole-design sweep, the wait for it, and the fallback to it.
         InMemoryFile? file = context.File as InMemoryFile;
         try
         {
-            InMemorySystemVerilogCore.HierarchyAnalysisReport report =
-                AnalyzeHierarchyFor(file, null, parseAllItems: true);
+            int parsed = _core.WalkHierarchyAt(
+                file,
+                context.InstancePathSegments,
+                System.Threading.CancellationToken.None,
+                parseAllItems: true,
+                out string? message);
 
-            // <b>The result goes to the Parse Log, not to a document.</b> The row
-            // used to answer with text the client opened as an untitled editor,
-            // which left a tab showing a one-line summary instead of the file the
-            // user was working on. A parse RESULT belongs in the log pane, which
-            // already carries the per-parse lines this walk produced.
-            SystemVerilogCore.Global.AppendLog(
-                "Parse All Items: " + report.ParsedInstanceCount + " instance(s), "
-                    + report.VisitedFileCount + " file(s) visited"
-                    + (report.WasCancelled ? ", CANCELLED" : string.Empty)
-                    + (report.WasTruncated ? ", TRUNCATED at the depth cap" : string.Empty)
-                    + (report.UnresolvedNames.Count == 0
-                        ? ", nothing unresolved"
-                        : ", " + report.UnresolvedNames.Count + " unresolved"),
-                report.WasCancelled || report.WasTruncated
+            if (parsed < 0)
+            {
+                // <b>Reported, not swallowed, and NOT retried against the whole
+                // design.</b> A stale node is a normal thing to hit (the tree is
+                // rebuilt after an edit); the user can act on "refresh the tree",
+                // and parsing everything would answer a different question.
+                ReportParseAllItems(message ?? "the selected node could not be resolved",
+                    SystemVerilogCore.LogColor.Warning);
+                return null;
+            }
+
+            ReportParseAllItems(
+                "Parse All Items: " + parsed + " instance(s) from "
+                    + (context.InstancePathSegments.Count == 0
+                        ? (file?.Id ?? "the selected file")
+                        : string.Join(".", context.InstancePathSegments))
+                    + (_core.LastWalkTruncated ? ", TRUNCATED at the depth cap" : string.Empty),
+                _core.LastWalkTruncated
                     ? SystemVerilogCore.LogColor.Warning
                     : SystemVerilogCore.LogColor.Info);
 
@@ -517,9 +628,28 @@ public sealed partial class LspHandler
         }
         catch (Exception ex)
         {
-            SystemVerilogCore.Global.AppendLog(
+            ReportParseAllItems(
                 "Parse All Items failed: " + ex.Message, SystemVerilogCore.LogColor.Error);
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Puts a Parse All Items outcome in the Parse Log <b>and</b> on screen.
+    /// </summary>
+    /// <remarks>
+    /// <b>The log alone is not "reporting".</b> The OutputChannel is invisible
+    /// until the user opens it, so a row that only logs looks like a row that did
+    /// nothing - which is exactly how the stale-selection and cancellation cases
+    /// used to appear. The status bar line is transient and needs no document, so
+    /// it can carry a warning without opening a tab.
+    /// </remarks>
+    private void ReportParseAllItems(string line, SystemVerilogCore.LogColor color)
+    {
+        SystemVerilogCore.Global.AppendLog(line, color);
+        if (color != SystemVerilogCore.LogColor.Info)
+        {
+            ShowUserMessage(line, warning: true);
         }
     }
 
@@ -563,6 +693,55 @@ public sealed partial class LspHandler
         SystemVerilogCore.Data.HierarchyAnalysisRequest? request,
         bool parseAllItems)
     {
+        // <b>A host's request names a NODE, so that node is the scope.</b> The
+        // API used to run the whole-design walk whatever the request said, so a
+        // host that asked about one node got every unrelated file parsed and
+        // every unresolved reference re-walked. The request already carries the
+        // tree's own addressing (uri + instance chain); using it is what makes
+        // the answer about the selection.
+        //
+        // A request with NO uri is the documented "every project" form, so that
+        // one still runs the whole-design walk - it is what the host explicitly
+        // asked for.
+        if (request != null && !string.IsNullOrEmpty(request.Uri))
+        {
+            bool settledHere = WaitForWorkspaceReady(
+                AnalysisReadinessTimeout, System.Threading.CancellationToken.None);
+
+            InMemorySystemVerilogCore.HierarchyAnalysisReport scoped = new();
+            int parsed = _core.WalkHierarchyAt(
+                file, request.InstancePath,
+                System.Threading.CancellationToken.None,
+                parseAllItems, out string? message);
+
+            if (parsed < 0)
+            {
+                // Reported as "nothing was analysed, and why" - never as a
+                // silently empty success, and never as a whole-design answer to a
+                // question about one node.
+                scoped.SelectionUnresolved = true;
+                scoped.Message = message;
+                scoped.WasCancelled = !settledHere;
+                scoped.VisitedFileCount = _core.LastWalkFileCount;
+                SystemVerilogCore.Global.AppendLog(
+                    "hierarchy analysis: " + (message ?? "the selection did not resolve"),
+                    SystemVerilogCore.LogColor.Warning);
+                return scoped;
+            }
+
+            scoped.ParsedInstanceCount = parsed;
+            scoped.VisitedFileCount = _core.LastWalkFileCount;
+            scoped.WasTruncated = _core.LastWalkTruncated;
+            scoped.WasCancelled = !settledHere;
+            // Unresolved names belong to the WHOLE design, and reporting them
+            // here would say "the selection still has unresolved references"
+            // about files it never looked at. The scoped rows report the selected
+            // subtree's outcome; the whole-design walk is where unresolved names
+            // are meaningful.
+            scoped.UnresolvedNames = Array.Empty<string>();
+            return scoped;
+        }
+
         // <b>The analysis waits for the workspace to settle, briefly.</b> It is
         // the one caller that needs the WHOLE design (a partial compile list is a
         // wrong answer, not a slow one). The wait is bounded: on a huge checkout,
@@ -662,6 +841,36 @@ public sealed partial class LspHandler
         }
 
         return System.IO.Path.GetDirectoryName(fsPath);
+    }
+
+    /// <summary>
+    /// Reads the instance chain a node menu was opened on (empty when the node is
+    /// a file / folder).
+    /// </summary>
+    /// <remarks>
+    /// The same coordinates <c>rtl/hierarchy</c> reports and <c>rtl/reparse</c>
+    /// accepts, so a row that needs "the parse of THIS instance" (Simulation
+    /// Setup) can ask for it with the server's own addressing instead of
+    /// re-deriving it from the label.
+    /// </remarks>
+    private static IReadOnlyList<string> ReadInstancePathSegments(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("instancePathSegments", out var element)
+            || element.ValueKind != JsonValueKind.Array)
+        {
+            return Array.Empty<string>();
+        }
+
+        List<string> segments = new();
+        foreach (JsonElement segment in element.EnumerateArray())
+        {
+            if (segment.ValueKind == JsonValueKind.String)
+            {
+                string? value = segment.GetString();
+                if (!string.IsNullOrEmpty(value)) segments.Add(value);
+            }
+        }
+        return segments;
     }
 
     /// <summary>Reads an optional string property, or null when absent / not a string.</summary>

@@ -633,6 +633,20 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     internal InMemoryFile? FindFileByUri(string? uri)
     {
         if (string.IsNullOrEmpty(uri)) return null;
+
+        // <b>The project that OWNS the path wins.</b> A URI should exist in
+        // exactly one project, but the table is per project and a stale entry can
+        // outlive a move, so "first project that has it" made the answer depend
+        // on dictionary order - the reported "the same relative path resolves to
+        // a different route in another project". The owner is decided by the
+        // longest matching workspace root (the same rule every other lookup
+        // uses), and a project that merely still holds a copy cannot win.
+        string? absolutePath = null;
+        try { absolutePath = new Uri(uri).LocalPath; } catch { /* not a file URI */ }
+
+        InMemoryProject? owner = FindProjectForPath(absolutePath);
+        if (owner?.FindFile(uri) is InMemoryFile owned) return owned;
+
         foreach (InMemoryProject project in _projects.Values)
         {
             if (project.FindFile(uri) is InMemoryFile file) return file;
@@ -961,12 +975,17 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// instantiation, is cut.
     /// </para>
     /// </remarks>
-    private void WalkBelow(
+    /// <returns>
+    /// False when the subtree was NOT walked completely (a cycle on this path, or
+    /// the depth cap), so a caller must not record it as reusable.
+    /// </returns>
+    private bool WalkBelow(
         InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token,
         bool yieldToForeground = true,
         HashSet<string>? ancestors = null,
         int depth = 0,
-        System.Collections.Concurrent.ConcurrentDictionary<string, byte>? descendedContent = null)
+        System.Collections.Concurrent.ConcurrentDictionary<string, byte>? descendedContent = null,
+        System.Collections.Concurrent.ConcurrentDictionary<InMemoryFile, byte>? visitedFiles = null)
     {
         token.ThrowIfCancellationRequested();
 
@@ -983,7 +1002,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             // Written from parallel file walks, so it is set atomically: a lost
             // update here would report a truncated walk as complete.
             System.Threading.Volatile.Write(ref _lastWalkTruncated, true);
-            return;
+            return false;
         }
 
         // The path-based cycle guard (see the remarks). Added before the parse so
@@ -992,15 +1011,106 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         ancestors ??= new HashSet<string>(StringComparer.Ordinal);
         string identity = WalkNodeIdentity(node);
 
-        if (!ancestors.Add(identity)) return;
+        // A repeat on the CURRENT path is a cycle. The subtree below it is
+        // infinite, so it must not be recorded as walked-to-the-leaves either -
+        // hence false rather than true.
+        if (!ancestors.Add(identity)) return false;
         try
         {
-            WalkBelowCore(file, node, token, yieldToForeground, ancestors, depth,
-                descendedContent);
+            return WalkBelowCore(file, node, token, yieldToForeground, ancestors, depth,
+                descendedContent, visitedFiles);
         }
         finally
         {
             ancestors.Remove(identity);
+        }
+    }
+
+    /// <summary>
+    /// The instance identities a whole-design walk has already descended to their
+    /// leaves for the CURRENT text, or null before the first walk.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why a walk needs this at all.</b> The walk starts from EVERY file, so a
+    /// diamond (or a fan-out reached from several starting points) is traversed
+    /// once per starting point: the PARSE is cached, but the traversal is not,
+    /// and neither is the builder call per level. Measured on a 20-level, 2-way
+    /// design that is what made Simulation Setup fail to finish inside 30
+    /// seconds - the same levels were re-walked down every path.
+    /// </para>
+    /// <para>
+    /// <b>Why it is not the per-pass set.</b> That one (<c>_freshlyParsedThisPass</c>)
+    /// answers "this pass already claimed this content" and must be forgotten
+    /// when the pass ends. This one answers "the leaves below this content are
+    /// already parsed for the text we have", which is what makes a REPEATED walk
+    /// cheap - and is exactly why it has to expire when the text changes.
+    /// </para>
+    /// <para>
+    /// <b>Only COMPLETE subtrees are recorded.</b> A cycle and the depth cap both
+    /// leave a subtree unwalked; reusing such a result would present a short
+    /// answer as a finished one, which is the failure this analysis exists to
+    /// avoid. It is also why the whole set is dropped on an edit rather than
+    /// filtered: a parse result that changed may have added or removed nodes
+    /// anywhere below it.
+    /// </para>
+    /// </remarks>
+    private System.Collections.Concurrent.ConcurrentDictionary<string, byte>? _completedWalkContent;
+
+    /// <summary>
+    /// Forgets what earlier walks descended, because the text it was computed
+    /// from changed.
+    /// </summary>
+    internal void InvalidateCompletedWalks()
+    {
+        _completedWalkContent = null;
+        _completedWalkGeneration = null;
+    }
+
+    /// <summary>
+    /// The project generations <see cref="_completedWalkContent"/> was computed
+    /// from.
+    /// </summary>
+    /// <remarks>
+    /// <b>Belt and braces on purpose.</b> The set is dropped explicitly when a
+    /// file is added, removed or edited, but there are several such entry points
+    /// and a missed one is a silently stale answer - the exact failure this
+    /// analysis exists to prevent. Storing the generation makes the check
+    /// self-validating: a set from a different generation is ignored whatever
+    /// path changed the project.
+    /// </remarks>
+    private string? _completedWalkGeneration;
+
+    /// <summary>The current text generation of every project, as one key.</summary>
+    private string CurrentTextGeneration()
+    {
+        System.Text.StringBuilder sb = new();
+        foreach (InMemoryProject project in _projects.Values)
+        {
+            sb.Append(project.Id).Append('=').Append(project.TextChangeGeneration).Append(';');
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Keeps the "already descended to the leaves" set for the text we have, or
+    /// starts a fresh one when the text changed since it was computed.
+    /// </summary>
+    /// <remarks>
+    /// <b>The generation check is what makes the set safe.</b> It is dropped
+    /// explicitly on an edit, but a file appearing or disappearing goes through
+    /// several paths; comparing the recorded generation catches every one of
+    /// them, so a set computed before a dependency arrived can never make the
+    /// next walk skip the subtree that dependency belongs to.
+    /// </remarks>
+    private void BeginOrContinueWalkContent()
+    {
+        string generation = CurrentTextGeneration();
+        if (_completedWalkContent == null
+            || !string.Equals(_completedWalkGeneration, generation, StringComparison.Ordinal))
+        {
+            _completedWalkContent = new(StringComparer.Ordinal);
+            _completedWalkGeneration = generation;
         }
     }
 
@@ -1063,10 +1173,15 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// <summary>
     /// The body of <see cref="WalkBelow"/>, already inside the cycle guard.
     /// </summary>
-    private void WalkBelowCore(
+    /// <returns>
+    /// True when the subtree below <paramref name="node"/> was fully descended,
+    /// so its content may be recorded as done for later passes.
+    /// </returns>
+    private bool WalkBelowCore(
         InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token,
         bool yieldToForeground, HashSet<string> ancestors, int depth,
-        System.Collections.Concurrent.ConcurrentDictionary<string, byte>? descendedContent = null)
+        System.Collections.Concurrent.ConcurrentDictionary<string, byte>? descendedContent = null,
+        System.Collections.Concurrent.ConcurrentDictionary<InMemoryFile, byte>? visitedFiles = null)
     {
         // Before the expensive part (the instance parse inside the builder).
         // A client request that is waiting for the tree semaphore gets it first,
@@ -1088,6 +1203,37 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             item.NotifyPresentationChanged();
         }
 
+        // <b>The instantiated module's own file is built to its bodies.</b>
+        //
+        // Listing the instance parses the module AS THAT INSTANCE (with the
+        // overrides applied) and caches that result under the instance key. The
+        // file's PLAIN parse - the declared-defaults one - is a separate result,
+        // and it is the one a compile-list collector reads for a module reached
+        // without overrides. It used to be built as a side effect of the
+        // whole-design walk visiting every file; a walk scoped to the selection
+        // does not visit unrelated files, so the files it DOES reach have to be
+        // promoted here.
+        //
+        // It is a no-op once the file is fully parsed, so this costs a flag check
+        // per instance on every later pass.
+        if (node is SystemVerilogCore.Data.VerilogInstanceItem { InstancedBuildingBlock.File: { } declaredIn }
+            && declaredIn is InMemoryFile declaredFile
+            && !ReferenceEquals(declaredFile, file))
+        {
+            declaredFile.EnsureBuiltForResolve();
+            // <b>And its OWN level, not just the instance's.</b> The children
+            // built below hang off the INSTANCE node; the compile-list collector
+            // looks an instantiation up on the FILE node
+            // (<c>file.FindInstanceItem(name)</c>), which is a different list.
+            // The whole-design walk used to fill that in as a side effect of
+            // visiting every file; a scoped walk has to do it for the files it
+            // reaches. One level, and the builder reuses the nodes it made.
+            if (visitedFiles != null && visitedFiles.TryAdd(declaredFile, 0))
+            {
+                declaredFile.GetTreeNodeChildrenPublic(declaredFile.CreateTreeNode());
+            }
+        }
+
         // <b>Stop re-descending content this pass already descended.</b>
         //
         // A fan-out instantiates ONE module from twenty places, and each of those
@@ -1102,30 +1248,69 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         // for correctness - which is why this cannot repeat the bug the earlier
         // content-keyed attempt had (that one skipped the NODE and left its flag
         // set).
+        // <b>Content already descended in THIS pass is not descended again.</b>
+        // It IS descended again in a LATER pass (see the reuse set below): "this
+        // subtree was walked in the pass that is running" says nothing about the
+        // next one, and a walk is started precisely because something changed.
         if (descendedContent != null)
         {
             string contentKey = WalkNodeIdentity(node);
             // TryAdd is the atomic "claim this content": a concurrent walk of
             // another file that reached the same module loses the race and skips,
             // which is exactly right - the work is identical.
-            if (!descendedContent.TryAdd(contentKey, 0)) return;
+            if (!descendedContent.TryAdd(contentKey, 0)) return true;
         }
 
-        foreach (IVerilogTreeNode child in children)
+        // <b>Content a PREVIOUS pass already walked to its leaves is not walked
+        // again.</b> This is the de-duplication that makes a large design finish:
+        // the walk starts from EVERY file, so without it a diamond or a deep
+        // fan-out is re-traversed once per starting point (measured: a 20-level,
+        // 2-way design never finished Simulation Setup inside 30 s). The parse
+        // itself was already cached, but the traversal - and with it the builder
+        // call per level - was not.
+        //
+        // The key is the instance identity (`ParsedDocument.KeyGenerator`: file +
+        // module + overrides), i.e. exactly what makes two nodes the same design.
+        // Cycles are NOT recorded, and neither is a subtree that was cut short by
+        // the depth cap or a cancellation: those results are not complete, and
+        // reusing them would present a short answer as a finished one.
+        bool reusable = false;
+        string reusableKey = string.Empty;
+        if (_completedWalkContent != null)
         {
-            token.ThrowIfCancellationRequested();
-
-            // Only instances nest: an include header and an imported package
-            // are leaves in the tree, so descending into them would parse
-            // nothing and only cost a lookup.
-            if (child.Kind is not (SystemVerilogCore.Tree.VerilogTreeNodeKind.ModuleInstance
-                or SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance))
-            {
-                continue;
-            }
-            WalkBelow(file, child, token, yieldToForeground, ancestors, depth + 1,
-                descendedContent);
+            reusableKey = WalkNodeIdentity(node);
+            reusable = _completedWalkContent.ContainsKey(reusableKey);
         }
+
+        bool complete = true;
+        if (!reusable)
+        {
+            foreach (IVerilogTreeNode child in children)
+            {
+                token.ThrowIfCancellationRequested();
+
+                // Only instances nest: an include header and an imported package
+                // are leaves in the tree, so descending into them would parse
+                // nothing and only cost a lookup.
+                if (child.Kind is not (SystemVerilogCore.Tree.VerilogTreeNodeKind.ModuleInstance
+                    or SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance))
+                {
+                    continue;
+                }
+                complete &= WalkBelow(file, child, token, yieldToForeground, ancestors, depth + 1,
+                    descendedContent, visitedFiles);
+            }
+        }
+
+        // Recorded only when the whole subtree was descended without a cycle or a
+        // cut. `ancestors` already told us a cycle was skipped (the descent
+        // returned without visiting), so the flag from the children is what
+        // carries that up.
+        if (complete && _completedWalkContent != null && reusableKey.Length > 0)
+        {
+            _completedWalkContent.TryAdd(reusableKey, 0);
+        }
+        return complete;
     }
 
     /// <summary>
@@ -1179,6 +1364,16 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         // ParseInstanceNode). Simulation Setup passes false, so it keeps using the
         // cache, which is right: it is reading the design, not repairing it.
         using IDisposable? fresh = parseAllItems ? InMemoryFile.BeginFreshParsePass() : null;
+
+        // <b>A whole-design walk is the foreground, so it stops the speculative
+        // work.</b> The background walk (StartHierarchyWalk) parses the design
+        // below a clicked node and yields to every client request; letting it
+        // keep running while a menu row walks the whole design means the two
+        // compete for the same parse semaphore and the row - the one the user is
+        // actually waiting on - loses. It is speculation, so it goes first.
+        CancelHierarchyWalk();
+
+        BeginOrContinueWalkContent();
 
         int parsed = 0;
         LastWalkFileCount = 0;
@@ -1258,6 +1453,173 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     }
 
     /// <summary>
+    /// Parses ONE selected node and everything below it, and nothing else.
+    /// </summary>
+    /// <param name="file">The file the instance chain starts at.</param>
+    /// <param name="instancePath">
+    /// Instance names below <paramref name="file"/>, outermost first; empty means
+    /// "the file's own first level".
+    /// </param>
+    /// <param name="message">Why nothing was walked, or null.</param>
+    /// <returns>How many instance nodes were materialised, or -1 when the node did
+    /// not resolve.</returns>
+    /// <remarks>
+    /// <para>
+    /// <b>This is what a node menu row must use.</b> "Parse All Items" is invoked
+    /// on a NODE, so the work is that node's subtree. The row used to run the
+    /// whole-design walk: after the selected file it went on to every unrelated
+    /// file and every unresolved reference, which on a real workspace is minutes
+    /// of parsing the user did not ask for.
+    /// </para>
+    /// <para>
+    /// <b>The workspace index is still used.</b> Resolving the chain and listing
+    /// each level goes through the same builder the tree uses
+    /// (<see cref="InMemoryFile.GetTreeNodeChildrenPublic"/>), which reads the
+    /// name spaces the workspace scan built - so nothing is re-scanned here. What
+    /// is deliberately NOT done is waiting for the whole workspace parse or
+    /// re-parsing branches that do not hang off the selected node.
+    /// </para>
+    /// <para>
+    /// <b>No fallback to the whole design.</b> If the chain does not resolve the
+    /// tree the user is looking at is stale, and the honest answer is to say so
+    /// (the caller reports it in the log and to the user) rather than to parse
+    /// everything and pretend that was the request.
+    /// </para>
+    /// </remarks>
+    internal int WalkHierarchyAt(
+        InMemoryFile? file,
+        IReadOnlyList<string> instancePath,
+        System.Threading.CancellationToken cancellationToken,
+        bool parseAllItems,
+        out string? message)
+    {
+        message = null;
+
+        using IDisposable? allItems = parseAllItems
+            ? InMemoryFile.IgnoreReparseRequests()
+            : null;
+        using IDisposable? fresh = parseAllItems ? InMemoryFile.BeginFreshParsePass() : null;
+
+        // The row the user is waiting on is the foreground; the speculative walk
+        // that fills in a previously clicked subtree is not (see
+        // WalkAllHierarchiesToLeaves for the same rule).
+        CancelHierarchyWalk();
+        BeginOrContinueWalkContent();
+
+        LastWalkFileCount = 0;
+        LastUnresolvedPassCount = 0;
+        LastWalkTruncated = false;
+
+        if (file == null)
+        {
+            message = "the node's file is not known to the server";
+            return -1;
+        }
+
+        // <b>The workspace INDEX is used - that is the point of it.</b>
+        //
+        // Resolving an instantiation to the file that declares it reads the
+        // project's `DefinitionNameSpace`, and a file that has never been parsed
+        // contributes nothing to it. So a dependency that appeared after the last
+        // scan is invisible until it is indexed, and the selection looks like it
+        // instantiates nothing.
+        //
+        // `EnsureProjectIndexed` is a header scan per file and a no-op for any
+        // file that already has a parse result, so this is cheap after the first
+        // call - and it is what makes "use the index, do not wait for the whole
+        // parse" possible at all. It does NOT parse bodies, so no unrelated file
+        // is descended into.
+        foreach (InMemoryProject known in _projects.Values)
+        {
+            InMemoryFile.EnsureProjectIndexed(known);
+        }
+
+        // The file's own bodies first: an index parse registered the block names
+        // and skipped them, so there would be nothing below to walk.
+        file.EnsureBuiltForResolve();
+        cancellationToken.ThrowIfCancellationRequested();
+        System.Threading.Interlocked.Increment(ref _lastWalkFileCount);
+
+        IVerilogTreeNode current = file.CreateTreeNode();
+        foreach (string segment in instancePath)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            IVerilogTreeNode? next = null;
+            foreach (IVerilogTreeNode candidate in file.GetTreeNodeChildrenPublic(current))
+            {
+                if (string.Equals(candidate.Name, segment, StringComparison.Ordinal))
+                {
+                    next = candidate;
+                    break;
+                }
+            }
+            if (next == null)
+            {
+                // Reported, not worked around: the tree the user right-clicked is
+                // stale, and parsing the whole design would answer a different
+                // question.
+                message = "the selected node (" + string.Join(".", instancePath)
+                    + ") is not in the hierarchy any more; refresh the tree and try again";
+                return -1;
+            }
+            current = next;
+        }
+
+        // <b>The selected node itself is parsed.</b> The row was invoked on it, so
+        // "I asked for it and nothing happened" must be impossible: the request
+        // flag is the existing "this node is stale" signal, and Parse All Items
+        // additionally ignores the stamps for the whole pass (see
+        // IgnoreReparseRequests).
+        if (current is SystemVerilogCore.Data.VerilogItem requested) requested.RequestReparse();
+
+        IReadOnlyList<IVerilogTreeNode> level = file.GetTreeNodeChildrenPublic(current);
+        if (current is SystemVerilogCore.Data.VerilogItem landed) landed.NotifyPresentationChanged();
+
+        int parsed = 1;
+        System.Collections.Concurrent.ConcurrentDictionary<string, byte> descendedContent
+            = new(StringComparer.Ordinal);
+        // Every file this walk reaches, at any depth. The unresolved pass below
+        // needs exactly this set: it is the selection's own dependency closure.
+        System.Collections.Concurrent.ConcurrentDictionary<InMemoryFile, byte> visitedFiles
+            = new();
+
+        foreach (IVerilogTreeNode child in level)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (child.Kind is not (SystemVerilogCore.Tree.VerilogTreeNodeKind.ModuleInstance
+                or SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance))
+            {
+                continue;
+            }
+
+            // yieldToForeground: false - this call IS the request the user is
+            // waiting for.
+            WalkBelow(file, child, cancellationToken, yieldToForeground: false,
+                descendedContent: descendedContent, visitedFiles: visitedFiles);
+            parsed++;
+        }
+
+        // <b>The unresolved pass, over the files this selection REACHED.</b>
+        //
+        // A file parsed before its dependency existed records the name as
+        // unfound, and only a NEW parse result clears it - so a dependency that
+        // appeared after the last parse stays invisible to the collector even
+        // though the tree now shows it. That is what the whole-design walk fixed
+        // with ReparseUnresolved.
+        //
+        // The scope is the difference: only the files this walk actually visited
+        // (the selected subtree's own files, plus the top) are re-parsed. A file
+        // the user did not select is not touched, which is the whole point of
+        // this entry point - and it is enough, because a name that resolves
+        // through some unrelated branch is not this selection's dependency.
+        List<InMemoryFile> visited = new(visitedFiles.Keys) { file };
+        ReparseUnresolved(visited, cancellationToken, pass => LastUnresolvedPassCount = pass);
+        return parsed;
+    }
+
+    /// <summary>
     /// Runs the whole-design walk and reports what it did, for a host that needs
     /// the analysis (not just the side effects) to decide what to do next.
     /// </summary>
@@ -1330,6 +1692,23 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         public bool WasCancelled;
         public bool WasTruncated;
         public IReadOnlyList<string> UnresolvedNames = Array.Empty<string>();
+
+        /// <summary>
+        /// True when the node the caller asked about could not be resolved, so
+        /// nothing was analysed.
+        /// </summary>
+        /// <remarks>
+        /// <b>Reported instead of falling back to the whole design.</b> A menu row
+        /// was invoked on ONE node; answering with a whole-design analysis would
+        /// parse everything the user did not select, which is exactly what the
+        /// scoped rows exist to avoid - and it would present an answer to a
+        /// question nobody asked. The client can act on "the node is stale"
+        /// (refresh the tree); it cannot act on "here is the whole design".
+        /// </remarks>
+        public bool SelectionUnresolved;
+
+        /// <summary>Why nothing was analysed, when <see cref="SelectionUnresolved"/>.</summary>
+        public string? Message;
     }
 
     /// <summary>
@@ -1434,6 +1813,52 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         IReadOnlyList<InMemoryProject> projects, System.Threading.CancellationToken cancellationToken,
         Action<int>? onPass = null)
     {
+        List<InMemoryFile> all = new();
+        foreach (InMemoryProject project in projects)
+        {
+            foreach (InMemoryFile file in project.FilesInternal) all.Add(file);
+        }
+        ReparseUnresolvedFiles(projects, all, cancellationToken, onPass);
+    }
+
+    /// <summary>
+    /// The unresolved pass over an explicit file set: the files a SCOPED walk
+    /// reached.
+    /// </summary>
+    /// <remarks>
+    /// <b>Same fixpoint, smaller scope.</b> A menu row was invoked on one node,
+    /// so re-parsing a file that only some unrelated branch references would be
+    /// work the user did not ask for - and on a large workspace that is most of
+    /// the cost. The names that matter to the selection resolve through the
+    /// selection's own files, so those are the ones re-parsed.
+    /// </remarks>
+    private void ReparseUnresolved(
+        IReadOnlyList<InMemoryFile> files,
+        System.Threading.CancellationToken cancellationToken,
+        Action<int>? onPass = null)
+    {
+        // Every project, because the walk that produced `files` could have
+        // crossed into another one through `// @project`: the DEPTH order below
+        // is computed over the whole instantiation graph.
+        ReparseUnresolvedFiles(
+            new List<InMemoryProject>(_projects.Values), files, cancellationToken, onPass);
+    }
+
+    /// <summary>
+    /// The unresolved fixpoint, over <paramref name="scope"/> only.
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="projects"/> is still needed for
+    /// <see cref="ComputeDependencyDepths"/>, which reads the whole instantiation
+    /// graph: the ORDER of the re-parses depends on it even when only a few files
+    /// are re-parsed.
+    /// </remarks>
+    private static void ReparseUnresolvedFiles(
+        IReadOnlyList<InMemoryProject> projects,
+        IReadOnlyList<InMemoryFile> scope,
+        System.Threading.CancellationToken cancellationToken,
+        Action<int>? onPass = null)
+    {
         // <b>Iterated to a fixpoint.</b> One pass is not always enough: a file
         // that reported an unresolved name can itself be the dependency another
         // file was waiting for, so re-parsing it can make a THIRD file resolve -
@@ -1466,20 +1891,17 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             // never stops reporting it, so the loop still needs the
             // "nothing changed" exit and MaxUnresolvedPasses as a backstop.
             List<InMemoryFile> candidates = new();
-            foreach (InMemoryProject project in projects)
+            foreach (InMemoryFile file in scope)
             {
-                foreach (InMemoryFile file in project.FilesInternal)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
+                cancellationToken.ThrowIfCancellationRequested();
 
-                    // Read the field, not the getter: asking for the parse result
-                    // builds the file, and this pass must not start parses of its own.
-                    SystemVerilogCore.Verilog.ParsedDocument? parsed = file.PeekParsedDocument;
-                    if (parsed == null) continue;
-                    if (parsed.UnfoundModules.Count == 0) continue;
+                // Read the field, not the getter: asking for the parse result
+                // builds the file, and this pass must not start parses of its own.
+                SystemVerilogCore.Verilog.ParsedDocument? parsed = file.PeekParsedDocument;
+                if (parsed == null) continue;
+                if (parsed.UnfoundModules.Count == 0) continue;
 
-                    candidates.Add(file);
-                }
+                candidates.Add(file);
             }
             if (candidates.Count == 0) return;   // nothing left: the normal exit
             onPass?.Invoke(pass + 1);
@@ -1765,8 +2187,15 @@ internal sealed class InMemoryProject : SystemVerilogCore.Data.VerilogItemProjec
     /// instance tree resolves to: an edit to any file of the project, and a file
     /// entering or leaving it.
     /// </remarks>
-    internal void InvalidateInstanceTrees() =>
+    internal void InvalidateInstanceTrees()
+    {
         System.Threading.Interlocked.Increment(ref _textChangeGeneration);
+        // The whole-design walk's "already descended to the leaves" set is a
+        // statement about ONE text, so it expires with the generation it was
+        // computed for. Without this a re-walk after an edit would skip the very
+        // subtree the user changed.
+        _owner?.InvalidateCompletedWalks();
+    }
 
     /// <summary>
     /// The parser settings this host presents (the plugin's, with the
@@ -6035,8 +6464,23 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     private InMemoryFile? GetFileForUri(string? uri)
     {
         if (string.IsNullOrEmpty(uri)) return null;
-        if (ProjectOwner?.FindFile(uri) is InMemoryFile own) return own;
-        return ProjectOwner?.Core?.FindFileByUri(uri);
+
+        // <b>Looked up by URI ACROSS every project, not "mine first".</b>
+        //
+        // The URI is the document's absolute identity (a `file:` URI, or the
+        // host's own document id), so it can only name one file - there is
+        // nothing for a project-local preference to disambiguate. Preferring the
+        // local project made the SAME relative path in two workspace folders
+        // resolve to whichever project happened to be asked first, so a
+        // `// @project` instance was resolved against the wrong source and its
+        // parameter overrides were applied to the wrong file.
+        InMemoryFile? byUri = ProjectOwner?.Core?.FindFileByUri(uri);
+        if (byUri != null) return byUri;
+
+        // The file's own project, then the core's table. The local fallback stays
+        // for a project built without an owner (the standalone test projects),
+        // where there is no core to ask.
+        return ProjectOwner?.FindFile(uri) as InMemoryFile;
     }
 
     /// <summary>

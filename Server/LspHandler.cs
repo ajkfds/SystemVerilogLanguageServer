@@ -412,6 +412,11 @@ public sealed partial class LspHandler
                     VisitedFileCount = report.VisitedFileCount,
                     WasCancelled = report.WasCancelled,
                     WasTruncated = report.WasTruncated,
+                    // A selection that did not resolve analysed NOTHING, so it is
+                    // reported as cancelled-with-a-reason: the host must not read
+                    // the (empty) counts as "the design has no files".
+                    SelectionUnresolved = report.SelectionUnresolved,
+                    Message = report.Message,
                     UnresolvedNames = report.UnresolvedNames,
                 };
             };
@@ -2897,6 +2902,15 @@ public sealed partial class LspHandler
     {
         if (project.FindFile(uri) is InMemoryFile known) return known;
 
+        // <b>A file already registered under ANOTHER project is returned as it
+        // is.</b> Clicking a `// @project` instance node asks about a file that
+        // belongs to the other workspace folder, so a project-local lookup misses
+        // it - and re-reading it from disk then overwrote the in-memory buffer
+        // (the user's unsaved edits) with the saved text, and could register a
+        // second copy of the same path in the asking project. The URI is unique
+        // across projects, so a hit here is the same file.
+        if (_core.FindFileByUri(uri) is InMemoryFile elsewhere) return elsewhere;
+
         string? path = UriToAbsolutePath(uri);
         if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
 
@@ -2907,7 +2921,13 @@ public sealed partial class LspHandler
         // the one that happened to ask: a project's name space holds only the
         // declarations below its own root, so registering a foreign file here
         // would make its modules visible without `// @project`.
-        InMemoryProject owner = _core.FindProjectForPath(path) ?? project;
+        //
+        // A file under NO root goes to the orphan project, exactly as
+        // GetOrCreateProjectForUri does. Falling back to the asking project put
+        // a foreign file into that project's name space - the very thing the
+        // rule above forbids - so the two resolution paths disagreed and only one
+        // of them was safe.
+        InMemoryProject owner = _core.FindProjectForPath(path) ?? _core.GetOrphanProject();
 
         try
         {
@@ -3292,6 +3312,34 @@ public sealed partial class LspHandler
         if (sender == null) return;
 
         sender(new LspMessage { Method = "semanticTokens/refresh" });
+    }
+
+    /// <summary>
+    /// Tells the user something the row could not do, through
+    /// <c>window/showMessage</c>.
+    /// </summary>
+    /// <param name="message">The text to show.</param>
+    /// <param name="warning">
+    /// <c>true</c> for a warning, <c>false</c> for information. Errors are not
+    /// raised from a menu row: nothing the user did is wrong, the tree is simply
+    /// out of date.
+    /// </param>
+    /// <remarks>
+    /// <b>Why a notification and not only the log.</b> The Parse Log is an output
+    /// channel that stays closed until the user opens it, so a row that only logs
+    /// its refusal looks like a row that did nothing. This is the same reasoning
+    /// that put a menu row's text into a read-only document instead of the log.
+    /// </remarks>
+    private void ShowUserMessage(string message, bool warning)
+    {
+        Action<LspMessage>? sender = NotificationSender;
+        if (sender == null) return;
+
+        sender(new LspMessage
+        {
+            Method = "window/showMessage",
+            Params = new { type = warning ? 2 : 3, message = "SystemVerilog: " + message },
+        });
     }
 
     /// <summary>

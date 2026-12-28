@@ -39,6 +39,7 @@
          only pulled Avalonia into the bundled server. The plugin reference below
          still brings the editor stack in transitively - that is what remains. -->
     <PackageReference Include="System.Text.Json" Version="11.0.1" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 
   <ItemGroup>

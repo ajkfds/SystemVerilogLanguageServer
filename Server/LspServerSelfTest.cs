@@ -34,6 +34,13 @@ public static class LspServerSelfTest
         options ??= new LspServerOptions();
 
         InMemorySystemVerilogCore core = new();
+        // <b>The same project-settings hook a real session installs.</b> The
+        // self test exists to prove the bytes that ship can answer, so it has to
+        // run the configuration the host would run: a wrapper's project settings
+        // (annotation separators, system task names) change how files parse, and
+        // a self test that skipped them could pass while the shipped server
+        // fails on the very same input.
+        core.ConfigureProjectSettings = options.ConfigureProjectSettings;
         LspHandler handler = new(core) { Options = options };
         using MemoryStream output = new();
         await using StreamWriter writer = new(output, leaveOpen: true);

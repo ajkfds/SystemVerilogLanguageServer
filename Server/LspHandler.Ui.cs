@@ -625,6 +625,7 @@ public sealed partial class LspHandler
                 Uri = action.Uri,
                 Line = action.Line,
                 Character = action.Character,
+                Length = action.Length,
             };
 
             if (action.Kind == "applyTextEdits" && action.Edits != null && file != null)
@@ -781,6 +782,14 @@ public sealed class UiWireAction
 
     /// <summary>Zero-based character for <c>reveal</c>.</summary>
     [JsonPropertyName("character")] public int? Character { get; set; }
+
+    /// <summary>
+    /// Length in characters of the word to SELECT for <c>reveal</c>, or null / 0
+    /// to only place the caret. Sent through from
+    /// <see cref="HostAction.Length"/> so the client can select the identifier a
+    /// row points at instead of leaving a bare caret in front of it.
+    /// </summary>
+    [JsonPropertyName("length")] public int? Length { get; set; }
 
     /// <summary>
     /// Instance path chain for <c>selectHierarchyNode</c>, relative to

@@ -45,7 +45,47 @@ public static class LspManifestTools
     /// <param name="write"><c>true</c> to rewrite, <c>false</c> to only check.</param>
     /// <returns>A process exit code.</returns>
     public static int RunHierarchyMenuManifest(string? packageJsonPath, bool write)
+        => RunHierarchyMenuManifest(packageJsonPath, write, registerHostRows: null);
+
+    /// <summary>
+    /// The same generator, with the HOST's own rows registered first.
+    /// </summary>
+    /// <param name="packageJsonPath">The extension's <c>package.json</c>.</param>
+    /// <param name="write"><c>true</c> to rewrite, <c>false</c> to only check.</param>
+    /// <param name="registerHostRows">
+    /// Registers the rows this host contributes before the manifest is built, or
+    /// null when the host adds none.
+    /// </param>
+    /// <remarks>
+    /// <para>
+    /// <b>This is the shared means a wrapper needs.</b> The manifest is built
+    /// from <see cref="SystemVerilogCore.Menus.HierarchyMenuCatalog"/>, so a
+    /// host's rows are only in it if they were registered first - and a wrapper
+    /// that forgot to do that produced a <c>package.json</c> missing its own
+    /// rows, with nothing reporting it (VS Code simply never showed them).
+    /// Passing the registration here means every wrapper generates the file the
+    /// same way, from its own definition, instead of keeping a per-wrapper
+    /// script that has to be kept in step.
+    /// </para>
+    /// <para>
+    /// <b>It is also what makes "no diff for wrapper-specific ids" possible.</b>
+    /// The committed <c>package.json</c> is generated with NO settings file, so
+    /// it holds exactly the rows the built-in server defines. A wrapper's own
+    /// ids then never appear in the repository at all: they are written into the
+    /// user's copy at build time, from the definition that user's settings
+    /// produced.
+    /// </para>
+    /// </remarks>
+    /// <returns>A process exit code.</returns>
+    public static int RunHierarchyMenuManifest(
+        string? packageJsonPath, bool write, Action? registerHostRows)
     {
+        if (registerHostRows != null)
+        {
+            // Before anything reads the catalog: Build() walks it.
+            registerHostRows();
+        }
+
         if (string.IsNullOrEmpty(packageJsonPath))
         {
             Console.Error.WriteLine(

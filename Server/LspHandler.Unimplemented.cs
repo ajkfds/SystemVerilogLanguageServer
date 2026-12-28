@@ -539,19 +539,155 @@ public sealed partial class LspHandler
     private void HandleDidChangeWatchedFiles(JsonElement parameters, CancellationToken cancellationToken)
     {
         // A settings file change is the one file change that alters the parse
-        // itself: re-read it before the rescan so files parsed afterwards already
-        // use the new values.
-        if (TouchesSetupFile(parameters))
+        // itself: re-read it before anything else so files parsed afterwards
+        // already use the new values.
+        bool setupChanged = TouchesSetupFile(parameters);
+        if (setupChanged)
         {
             ReloadSetupFiles();
         }
 
-        // Each workspace folder is its own project, so the rescan runs per
-        // project: a file is registered in the name space of the workspace it
-        // lives in, never in a shared one.
-        RescanAllWorkspaceProjects();
-        // files appeared / disappeared: the tree must redraw
-        PushHierarchyInvalidated("didChangeWatchedFiles");
+        // <b>Only the files the client reported are re-read.</b>
+        //
+        // This used to re-scan every workspace root synchronously: on a large
+        // checkout that is a directory walk per notification, and it runs on the
+        // message loop, so every other LSP request waited behind it - the
+        // reported "saving a file stalls the server". The client already tells
+        // us WHICH files changed, so the work is one stat + one read per entry.
+        //
+        // A save is the common case and the entry is the file itself. Files
+        // that appeared or disappeared are the same shape: the entry names them.
+        // Only an event that cannot be attributed to a file (a settings reload,
+        // or a malformed notification) still needs the directory walk, and that
+        // is a different question from "this file changed".
+        List<string> changedUris = ReadChangedUris(parameters);
+
+        if (setupChanged || changedUris.Count == 0)
+        {
+            // A settings file can change how EVERY file parses, so the file
+            // table itself is not the answer there. An unattributable event is
+            // treated the same way: doing the walk is correct, and doing nothing
+            // would leave the tree stale with no way to notice.
+            RescanAllWorkspaceProjects();
+            PushHierarchyInvalidated("didChangeWatchedFiles");
+            return;
+        }
+
+        bool anyChanged = false;
+        foreach (string rawUri in changedUris)
+        {
+            if (ApplyWatchedFileChange(rawUri)) anyChanged = true;
+        }
+
+        // Nothing the server knows about changed (an unrelated extension's file,
+        // or an entry that is already current): no push, so the client does not
+        // re-ask for a tree that cannot have changed.
+        if (anyChanged) PushHierarchyInvalidated("didChangeWatchedFiles");
+    }
+
+    /// <summary>
+    /// The URIs a <c>workspace/didChangeWatchedFiles</c> notification names, in
+    /// the order the client sent them.
+    /// </summary>
+    private static List<string> ReadChangedUris(JsonElement parameters)
+    {
+        List<string> uris = new();
+        if (!parameters.TryGetProperty("changes", out JsonElement changes)) return uris;
+        if (changes.ValueKind != JsonValueKind.Array) return uris;
+
+        foreach (JsonElement change in changes.EnumerateArray())
+        {
+            if (!change.TryGetProperty("uri", out JsonElement uriProperty)) continue;
+            if (uriProperty.ValueKind != JsonValueKind.String) continue;
+            string? uri = uriProperty.GetString();
+            if (!string.IsNullOrEmpty(uri)) uris.Add(uri!);
+        }
+        return uris;
+    }
+
+    /// <summary>
+    /// Brings one reported file's in-memory entry in line with the disk, and
+    /// answers whether anything the server knows about changed.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Open documents are left alone.</b> The buffer is authoritative, so a
+    /// watcher notification about a file the user has open must not overwrite
+    /// their unsaved text. That is the same rule the workspace scan follows (see
+    /// <c>RegisterUnlessOpen</c>), and it is why this is not just a call to
+    /// <c>AddOrUpdateFile</c>.
+    /// </para>
+    /// <para>
+    /// <b>Deleted files are removed from the project</b>, so a stale entry stops
+    /// resolving. Removal also bumps the project generation, which is what
+    /// expires the instance parse cache and the walk's "already descended" set -
+    /// without that a re-walk after a delete would keep serving the removed
+    /// file's subtree.
+    /// </para>
+    /// </remarks>
+    private bool ApplyWatchedFileChange(string rawUri)
+    {
+        string uri = NormalizeUri(rawUri);
+        string? path = UriToAbsolutePath(uri);
+
+        // A file outside every workspace root is not part of the design, and a
+        // URI that does not name a file at all (a virtual document) cannot be
+        // read. Neither is a reason to fall back to a whole-workspace scan.
+        if (string.IsNullOrEmpty(path)) return false;
+
+        InMemoryProject? owner = _core.FindProjectForPath(path);
+        if (owner == null) return false;
+
+        string ext = Path.GetExtension(path);
+        if (ext is not (".sv" or ".svh" or ".v" or ".vh")) return false;
+
+        InMemoryFile? known = owner.FindFile(uri) as InMemoryFile;
+
+        if (!File.Exists(path))
+        {
+            if (known == null) return false;   // already gone / never known
+            // Under the open-document lock, like every other removal: a
+            // `didOpen` that landed in between must win (see RemoveUnlessOpen).
+            return RemoveUnlessOpen(new[] { uri }, owner.RemoveFile) > 0;
+        }
+
+        // The buffer wins: an open document's text is newer than the disk's.
+        if (IsOpenUri(uri)) return false;
+
+        string text;
+        try
+        {
+            text = File.ReadAllText(path);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        // <b>An unchanged file changed nothing the tree shows.</b> A watcher
+        // notification is not proof that the CONTENT moved: editors report saves
+        // of untouched files, build systems rewrite identical output, and a
+        // touch changes only the timestamp. Answering "changed" here would make
+        // the client re-ask for a tree that is already correct - the noise the
+        // push is supposed to be free of.
+        if (known != null && string.Equals(known.CodeDocumentText, text, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        bool isSystemVerilog = ext is ".sv" or ".svh";
+        InMemoryFile updated = owner.AddOrUpdateFile(uri, path, text, isSystemVerilog);
+
+        // Parse it here rather than lazily: the notification exists because the
+        // file changed, and the tree / diagnostics are what the user is about to
+        // look at. A newly discovered file is the same case.
+        updated.Rebuild();
+        PushDiagnostics(owner, uri);
+        return true;
     }
 
     /// <summary>

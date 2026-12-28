@@ -61,6 +61,20 @@ public sealed partial class LspHandler
         /// only knows offsets, the client only knows positions.
         /// </summary>
         public InMemoryFile? File { get; }
+
+        /// <summary>
+        /// Serialises this form's events so they are applied in arrival order.
+        /// </summary>
+        /// <remarks>
+        /// <b>Per session, not global.</b> The controller keeps state that an
+        /// event mutates (the caret, the pending input, the selection), so two
+        /// events of the same form must not be dispatched concurrently - and
+        /// requests are handled concurrently, so without this the earlier event
+        /// can be applied last and rewind the state. Two OPEN forms are
+        /// independent, so a global lock would only make one form's slow handler
+        /// delay another's.
+        /// </remarks>
+        public object EventLock { get; } = new();
     }
 
     /// <summary>
@@ -508,36 +522,60 @@ public sealed partial class LspHandler
     {
         List<MessageListController.MessageListEntry> entries = new();
 
+        // <b>The "active" scope answers from ONE file.</b> It used to walk every
+        // project's every file and skip the ones that did not match, which is a
+        // full table scan per keystroke-driven refresh for a question about a
+        // single document. The URI is the document's identity, so the lookup is
+        // a dictionary hit.
+        if (scope == "active")
+        {
+            if (activeUri == null) return entries;
+
+            InMemoryFile? only = _core.FindFileByUri(activeUri);
+            if (only == null) return entries;
+
+            AppendMessageEntries(only, entries);
+            return entries;
+        }
+
         foreach (InMemoryProject project in _core.Projects)
         {
             foreach (InMemoryFile file in project.Files)
             {
-                if (scope == "active")
-                {
-                    if (activeUri == null) continue;
-                    if (!string.Equals(file.Id, activeUri, StringComparison.Ordinal)) continue;
-                }
-
-                SystemVerilogCore.Documents.EditableTextDocument doc = file.CodeDocument;
-                foreach (ISystemVerilogDiagnostic diagnostic in file.Diagnostics)
-                {
-                    int line = doc.GetLineAt(diagnostic.Range.StartIndex);
-                    int character = diagnostic.Range.StartIndex - doc.GetLineStartIndex(line);
-
-                    entries.Add(new MessageListController.MessageListEntry
-                    {
-                        Uri = file.Id,
-                        FileName = Path.GetFileName(file.Id),
-                        Line = line,
-                        Character = character,
-                        Severity = SeverityName(diagnostic.Severity),
-                        Message = diagnostic.Message,
-                    });
-                }
+                AppendMessageEntries(file, entries);
             }
         }
 
         return entries;
+    }
+
+    /// <summary>
+    /// Appends one file's diagnostics as message rows.
+    /// </summary>
+    /// <remarks>
+    /// Shared by both scopes so the two cannot produce differently shaped rows -
+    /// the pane lists "the current file" and "the whole workspace" from the same
+    /// data, and a difference in one would look like a bug in the other.
+    /// </remarks>
+    private static void AppendMessageEntries(
+        InMemoryFile file, List<MessageListController.MessageListEntry> entries)
+    {
+        SystemVerilogCore.Documents.EditableTextDocument doc = file.CodeDocument;
+        foreach (ISystemVerilogDiagnostic diagnostic in file.Diagnostics)
+        {
+            int line = doc.GetLineAt(diagnostic.Range.StartIndex);
+            int character = diagnostic.Range.StartIndex - doc.GetLineStartIndex(line);
+
+            entries.Add(new MessageListController.MessageListEntry
+            {
+                Uri = file.Id,
+                FileName = Path.GetFileName(file.Id),
+                Line = line,
+                Character = character,
+                Severity = SeverityName(diagnostic.Severity),
+                Message = diagnostic.Message,
+            });
+        }
     }
 
     private static string SeverityName(SystemVerilogSeverity severity) => severity switch
@@ -586,7 +624,23 @@ public sealed partial class LspHandler
             Value = StringOrNull(parameters, "value"),
         };
 
-        UiActionResult result = session.Controller.Handle(uiEvent);
+        // <b>Events of ONE form are handled in arrival order.</b>
+        //
+        // Requests run concurrently (see LspServerHost), so two events of the
+        // same form - a keystroke and the click that followed it - could be
+        // dispatched in either order. The controller keeps state (the caret, the
+        // pending input, the selection), so the EARLIER event applied last
+        // rewinds it: the reported "typing fast makes the form jump back". The
+        // per-session lock serialises one form's events and leaves other forms
+        // and every other request running in parallel.
+        //
+        // It is per SESSION, not global: two open forms are independent, and a
+        // global lock would make one form's slow handler delay another's.
+        UiActionResult result;
+        lock (session.EventLock)
+        {
+            result = session.Controller.Handle(uiEvent);
+        }
 
         // A closed panel is dropped so its state cannot be reached again.
         if (HasAction(result, "closePanel")) _uiSessions.Remove(panelId);

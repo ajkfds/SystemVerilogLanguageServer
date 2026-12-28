@@ -309,7 +309,8 @@ public sealed partial class LspHandler
         // data layer only says "this item changed", and each host decides how
         // to surface it. Without this, a background parse would leave the
         // VS Code tree stale until the user pressed refresh.
-        _core.PresentationChangedNotification = reason => PushHierarchyInvalidated(reason);
+        _core.PresentationChangedNotification = (reason, expandToken, parentExpandToken) =>
+            PushHierarchyInvalidated(reason, expandToken, parentExpandToken);
         RegisterDefaultHandlers();
     }
 
@@ -836,7 +837,10 @@ public sealed partial class LspHandler
         {
             if (System.Threading.Interlocked.Increment(ref sinceIndexPush) % ScanPushBatchSize != 0) return;
             _preparation.SetCounts(added.Count, done, 0);
-            PushHierarchyInvalidated("workspaceIndexing");
+            // progress: the index pass reports while it runs (see
+            // PushHierarchyInvalidated). Its completion is the
+            // workspaceReady / workspaceParsed push below, which is not throttled.
+            PushHierarchyInvalidated("workspaceIndexing", progress: true);
             PushWorkspaceState();
         });
         _preparation.SetIndexedCount(added.Count);
@@ -1252,7 +1256,11 @@ public sealed partial class LspHandler
                 if (++sincePush >= ScanPushBatchSize)
                 {
                     sincePush = 0;
-                    PushHierarchyInvalidated("workspaceScanning");
+                    // progress: the scan reports while it runs, so a big
+                    // checkout fills the tree in. Throttled (see
+                    // PushHierarchyInvalidated); "workspaceScanned" is the
+                    // completion push and is never delayed.
+                    PushHierarchyInvalidated("workspaceScanning", progress: true);
                     PushWorkspaceState();
                 }
             }
@@ -1622,29 +1630,104 @@ public sealed partial class LspHandler
         // `force` on the request is still accepted (and ignored): it used to be
         // the only way to get this behaviour, so an older client sending it must
         // not be an error.
-        bool parsedAsInstance = instancePath != null
-            && instancePath.Count > 0
-            && file.ForceRebuildAsInstance(parentUri, instancePath);
-        if (!parsedAsInstance)
-        {
-            // A plain FILE node: always parse it.
-            file.Rebuild();
-        }
-        PushDiagnostics(project, uri);
-
-        // The parse result changed, so the CLIENT's colour table is stale - and
-        // it has no way to know that. `provideDocumentSemanticTokens` runs only
-        // when VS Code asks, and it asks when the TEXT changes; `rtl/reparse`
-        // re-parses the same text with a different block selected, so nothing
-        // asked again and the previous click's colours stayed on screen
-        // (measured: clicking A, B then C left every module grey, because the
-        // first click's "A is inactive" table was never replaced).
+        // <b>The parse itself runs OFF the request thread.</b>
         //
-        // `semanticTokens/refresh` is the LSP way to say "ask me again": the
-        // client re-runs its provider for the visible editors.
-        PushSemanticTokensRefresh();
+        // Phase 1 / Phase 2 were already backgrounded, but this - the actual
+        // Rebuild / ForceRebuildAsInstance - was still inline, so parsing one
+        // large module blocked the message loop for its whole duration and no
+        // other request was answered meanwhile. The reported symptom was exactly
+        // that: "while a big file is parsing, nothing else responds".
+        //
+        // The reply therefore describes what the server DECIDED, not a result it
+        // already holds: `parsed` says the request was accepted, and the tree,
+        // the diagnostics and the colour table are pushed when the parse lands.
+        // The client never needed the parse result to answer anything - it asks
+        // for the level with its own rtl/hierarchy call.
+        InMemoryFile target = file;
+        string targetUri = uri;
+        InMemoryProject targetProject = project;
+        bool hasInstance = instancePath != null && instancePath.Count > 0;
+        string? chainParent = parentUri;
+        IReadOnlyList<string> chain = instancePath ?? (IReadOnlyList<string>)Array.Empty<string>();
+        string? parseKey = null;
 
-        // PHASE 1, on this thread: materialise the one level the user clicked
+        System.Threading.Tasks.Task reparse = System.Threading.Tasks.Task.Run(() =>
+        {
+            // <b>One parse of a document at a time.</b> Two clicks on the same
+            // file now overlap (the reply no longer waits for the parse), and a
+            // parse APPENDS its colour spans and fold regions to the document -
+            // so two running at once left the previous one's spans in place
+            // (measured: a duplicated fold range and one extra colour span per
+            // overlapping click). The lock is per DOCUMENT, so clicks on
+            // different files still parse in parallel.
+            lock (ReparseLockFor(targetUri))
+            {
+            try
+            {
+                bool parsedAsInstance = hasInstance
+                    && target.ForceRebuildAsInstance(chainParent, chain);
+                if (!parsedAsInstance)
+                {
+                    // A plain FILE node: always parse it.
+                    target.Rebuild();
+                }
+
+                // Everything that depends on the new parse result is published
+                // HERE, after it exists - pushing it from the request thread
+                // would describe the previous parse.
+                parseKey = target.CurrentParseKey;
+                PushDiagnostics(targetProject, targetUri);
+                PushSemanticTokensRefresh();
+                // The fold ranges exist only now, so they ride the push: the
+                // reply went out before this parse even started.
+                PushHierarchyInvalidated(
+                    "reparse",
+                    foldRanges: ToFoldRangeDto(target.GetOtherBlockFoldRanges()));
+            }
+            catch (Exception ex)
+            {
+                SystemVerilogCore.Global.AppendLog(
+                    "rtl/reparse: parse failed: " + ex.Message,
+                    SystemVerilogCore.LogColor.Error);
+                ShowUserMessage("the file could not be parsed: " + ex.Message, warning: true);
+            }
+            }
+        });
+
+        // <b>A host with no notification channel has to wait.</b>
+        //
+        // The parse is backgrounded so the message loop keeps answering while a
+        // large file parses - but a headless host (the test suite, a one-shot
+        // command) has no `NotificationSender`, so it would never learn that the
+        // parse landed and every caller would read the PREVIOUS result. Waiting
+        // here is the honest behaviour for such a host: it has no other way to
+        // observe the outcome, and it is not a message loop anyone is waiting on.
+        //
+        // A real session has a sender, so this never blocks it: the pushes carry
+        // the level, the diagnostics and the colour table instead.
+        if (NotificationSender == null)
+        {
+            try
+            {
+                reparse.Wait(TimeSpan.FromSeconds(60));
+            }
+            catch (AggregateException)
+            {
+                // Already reported inside the task (see its catch).
+            }
+        }
+        else
+        {
+            // Recorded so a host that does have a sender can still wait when it
+            // wants to (WaitForPendingReparses).
+            lock (_pendingReparses)
+            {
+                _pendingReparses.RemoveAll(t => t.IsCompleted);
+                _pendingReparses.Add(reparse);
+            }
+        }
+
+        // PHASE 1: materialise the one level the user clicked
         // and push it, so the children exist BEFORE the client's rtl/hierarchy
         // request arrives. This is the difference the user sees - the tree used
         // to wait for the background walk below to get round to this level.
@@ -1669,18 +1752,10 @@ public sealed partial class LspHandler
         // two are different documents, so passing `file` would resolve the
         // chain against the wrong tree and materialise nothing.
         //
-        // <b>Phase 1 runs in the BACKGROUND now.</b>
-        //
-        // It used to run here, on the request thread, so the reply carried a
-        // level that was already materialised. The cost was that the whole
-        // message loop stopped for the duration: parsing one large module made
-        // every other command wait, which is the reported "while it is parsing,
-        // nothing else is accepted".
-        //
-        // The level is not needed to ANSWER this request - the client asks for
-        // it with its own rtl/hierarchy call - so it is started here and the
-        // reply goes out immediately. The push that follows tells the client
-        // the level landed (see NotifyItemPresentationChanged).
+        // PHASE 1 and PHASE 2 stay on this thread: they only START work, and
+        // starting it here is what orders the clicked level ahead of the walk
+        // (the listing and the walk share one unfair semaphore, see
+        // WaitForForegroundHierarchy). Neither waits for a parse.
         _core.ReparseLevelInBackgroundFor(walkRoot);
 
         // PHASE 2, in the background: everything BELOW that level. The first
@@ -1691,25 +1766,77 @@ public sealed partial class LspHandler
         // stays cheap.
         _core.StartHierarchyWalk(walkRoot);
 
-        // Which blocks the editor should FOLD, because they are not the one the
-        // document is now shown as.
+        // <b>The reply reports what was DECIDED, not a parse result.</b>
         //
-        // The client cannot derive this: "which block is selected" is parse
-        // knowledge. So the ranges travel with the reply and the client only
-        // performs the fold. A plain file parse returns none (nothing is
-        // secondary), and the client then leaves the folding alone.
+        // The parse is still running (see above), so `parseKey` and the fold
+        // ranges do not exist yet - they are pushed with the diagnostics when it
+        // lands. What the client can rely on is that the request was accepted;
+        // it never used these fields to decide anything (the decision moved to
+        // the server), they were only reported for diagnosis. `parseKey` is
+        // therefore null on this reply and the parse log carries the real one.
         return new
         {
             parsed = true,
-            instance = parsedAsInstance,
-            // What the document now shows, as the same key the instance parse
-            // cache uses. The client does not need it to decide anything (that
-            // is the point of moving the decision here) - it is reported so the
-            // two sides can be compared while diagnosing, and so a host that
-            // wants to correlate a click with a parse-log line can.
-            parseKey = file.CurrentParseKey,
-            foldRanges = ToFoldRangeDto(file.GetOtherBlockFoldRanges()),
+            instance = hasInstance,
+            parseKey,
         };
+    }
+
+    /// <summary>The re-parses <c>rtl/reparse</c> started and has not finished.</summary>
+    private readonly List<System.Threading.Tasks.Task> _pendingReparses = new();
+
+    /// <summary>One lock per document being re-parsed (see HandleReparse).</summary>
+    private readonly Dictionary<string, object> _reparseLocks = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The lock that serialises re-parses of <paramref name="uri"/>.
+    /// </summary>
+    /// <remarks>
+    /// <b>Per document, not global.</b> Two clicks on the same file overlap now
+    /// that the reply no longer waits for the parse, and a parse APPENDS its
+    /// colour spans and fold regions to the document - so two at once leave the
+    /// first one's spans behind (measured: a duplicated fold range). Clicks on
+    /// different files are independent, so a global lock would only serialise
+    /// unrelated work.
+    /// </remarks>
+    private object ReparseLockFor(string uri)
+    {
+        lock (_reparseLocks)
+        {
+            if (!_reparseLocks.TryGetValue(uri, out object? found))
+            {
+                found = new object();
+                _reparseLocks[uri] = found;
+            }
+            return found;
+        }
+    }
+
+    /// <summary>
+    /// Waits until every re-parse started so far has finished (for the tests).
+    /// </summary>
+    /// <remarks>
+    /// <b>The client does not wait for this.</b> A re-parse is backgrounded so the
+    /// message loop keeps answering while a large file parses, and the tree /
+    /// diagnostics / colour table are pushed when it lands - so the real client
+    /// is told. A test has no notification sender, so it waits here instead,
+    /// which is the same pattern <c>WaitForPendingLevelParses</c> uses for the
+    /// level parses.
+    /// </remarks>
+    internal void WaitForPendingReparses(TimeSpan? timeout = null)
+    {
+        TimeSpan limit = timeout ?? TimeSpan.FromSeconds(30);
+        while (true)
+        {
+            System.Threading.Tasks.Task[] pending;
+            lock (_pendingReparses)
+            {
+                _pendingReparses.RemoveAll(t => t.IsCompleted);
+                if (_pendingReparses.Count == 0) return;
+                pending = _pendingReparses.ToArray();
+            }
+            System.Threading.Tasks.Task.WaitAll(pending, limit);
+        }
     }
 
     /// <summary>The fold ranges as the client receives them.</summary>
@@ -3405,16 +3532,72 @@ public sealed partial class LspHandler
     /// <see cref="NotificationSender"/>.
     /// </para>
     /// </summary>
-    private void PushHierarchyInvalidated(string reason)
+    private void PushHierarchyInvalidated(
+        string reason,
+        string? expandToken = null,
+        string? parentExpandToken = null,
+        bool progress = false,
+        List<FoldRangeDto>? foldRanges = null)
     {
         Action<LspMessage>? sender = NotificationSender;
         if (sender == null) return;
 
+        // <b>Progress is throttled; completion is not.</b> A scan or a walk
+        // announces every batch, and each push makes the client re-ask for the
+        // expanded nodes - so an unthrottled progress push turns a large
+        // workspace into a request storm. The COMPLETION push must go out
+        // immediately: delaying it is what made the tree appear to catch up only
+        // after everything had finished.
+        if (progress && !ShouldPushProgress(reason)) return;
+
         sender(new LspMessage
         {
             Method = "rtl/hierarchyInvalidated",
-            Params = new HierarchyInvalidatedParams { Reason = reason },
+            Params = new HierarchyInvalidatedParams
+            {
+                Reason = reason,
+                ExpandToken = expandToken,
+                ParentExpandToken = parentExpandToken,
+                Progress = progress,
+                FoldRanges = foldRanges,
+            },
         });
+    }
+
+    /// <summary>
+    /// How often a <c>progress</c> push may be sent. Completion pushes are never
+    /// rate limited.
+    /// </summary>
+    /// <remarks>
+    /// <b>Measured against the client, not the server.</b> Each push makes the
+    /// client re-fetch every expanded node, and the fetch is a round trip - so a
+    /// scan of a large checkout produced more requests than files. 100 ms keeps
+    /// the tree visibly filling in (ten updates a second reads as continuous)
+    /// while bounding the requests to ten a second however big the workspace is.
+    /// </remarks>
+    private static readonly TimeSpan ProgressPushInterval = TimeSpan.FromMilliseconds(100);
+
+    /// <summary>The last time a progress push was sent, per reason.</summary>
+    private readonly Dictionary<string, long> _lastProgressPush = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// True when a progress push is due. The LAST one of a phase is not special:
+    /// the phase's completion push (which is not <c>progress</c>) is what carries
+    /// the final state.
+    /// </summary>
+    private bool ShouldPushProgress(string reason)
+    {
+        long now = Environment.TickCount64;
+        lock (_lastProgressPush)
+        {
+            if (_lastProgressPush.TryGetValue(reason, out long last)
+                && now - last < (long)ProgressPushInterval.TotalMilliseconds)
+            {
+                return false;
+            }
+            _lastProgressPush[reason] = now;
+            return true;
+        }
     }
 
     // ---------------------- helpers ----------------------
@@ -3716,13 +3899,79 @@ public sealed class PublishDiagnosticsParams
 }
 
 /// <summary>
-/// Body of the <c>rtl/hierarchyInvalidated</c> notification. The client only
-/// needs to redraw the tree, so <see cref="Reason"/> is informational (it shows
-/// up in the extension log).
+/// Body of the <c>rtl/hierarchyInvalidated</c> notification: which part of the
+/// tree changed.
 /// </summary>
+/// <remarks>
+/// <para>
+/// <b>A payload, not just a reason.</b> The client used to redraw the ROOT and
+/// every expanded node for any push, so a level that landed deep in one branch
+/// made the whole visible tree re-fetch - and the user could not tell which
+/// node the server had actually finished.
+/// </para>
+/// <para>
+/// <b>The addressing is the tree's own</b> (<c>expandToken</c>, the same opaque
+/// token <c>rtl/hierarchy</c> returns), so the client compares tokens instead of
+/// re-deriving an instance path. <see cref="ExpandToken"/> names the node whose
+/// CHILDREN are now known; <see cref="ParentExpandToken"/> names the node whose
+/// child list changed (a sibling appeared or disappeared). A client that has
+/// neither expanded ignores the push for that node.
+/// </para>
+/// <para>
+/// <b>Absent tokens mean "everything".</b> A workspace scan, a save and a
+/// project change are not about one branch, and a client that receives a push
+/// without a token must still redraw - so the absence is the wide case, never
+/// "nothing".
+/// </para>
+/// </remarks>
 public sealed class HierarchyInvalidatedParams
 {
+    /// <summary>Why the server pushed (informational; shown in the client log).</summary>
     [JsonPropertyName("reason")] public string? Reason { get; set; }
+
+    /// <summary>
+    /// Expand token of the node whose CHILDREN are now materialised, or null
+    /// when the push is not about one node.
+    /// </summary>
+    [JsonPropertyName("expandToken")] public string? ExpandToken { get; set; }
+
+    /// <summary>
+    /// Expand token of the node whose CHILD LIST changed (a node appeared or
+    /// disappeared under it), or null.
+    /// </summary>
+    /// <remarks>
+    /// Separate from <see cref="ExpandToken"/> because the two are different
+    /// questions: "the children of this node are now parsed" and "the set of
+    /// children under this node is different". A client redraws the token it
+    /// has expanded, which may be either.
+    /// </remarks>
+    [JsonPropertyName("parentExpandToken")] public string? ParentExpandToken { get; set; }
+
+    /// <summary>
+    /// True while the server is still working (a scan / index / walk in
+    /// progress), so a client may coalesce these pushes more aggressively.
+    /// </summary>
+    /// <remarks>
+    /// <b>Progress is coalescible; completion is not.</b> A client that batches
+    /// progress notifications must flush the completion immediately, or the
+    /// final state waits for the next tick of its timer - the reported "the tree
+    /// only catches up after the parse finished".
+    /// </remarks>
+    [JsonPropertyName("progress")] public bool Progress { get; set; }
+
+    /// <summary>
+    /// Blocks the editor should FOLD because they are not the one the document
+    /// is now shown as; null when this push says nothing about folding.
+    /// </summary>
+    /// <remarks>
+    /// <b>It travels with the push because the reply precedes the parse.</b> The
+    /// click is answered immediately (the parse runs in the background, so the
+    /// message loop keeps serving other requests) and the fold ranges only exist
+    /// once the parse landed - so the reply cannot carry them. The client
+    /// performs them when this notification arrives, which is the same moment it
+    /// re-asks for the tree.
+    /// </remarks>
+    [JsonPropertyName("foldRanges")] public List<FoldRangeDto>? FoldRanges { get; set; }
 }
 
 /// <summary>

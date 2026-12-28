@@ -62,7 +62,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// handler for the whole session, while items live in per-project trees.
     /// </para>
     /// </summary>
-    internal Action<string>? PresentationChangedNotification { get; set; }
+    internal Action<string, string?, string?>? PresentationChangedNotification { get; set; }
 
     /// <summary>
     /// Subscribed to every item's <see cref="SystemVerilogCore.Data.VerilogItem.PresentationChanged"/>,
@@ -87,9 +87,74 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// </remarks>
     internal void NotifyItemPresentationChanged(SystemVerilogCore.Data.VerilogItem item)
     {
-        // A pending push already covers this change: the client re-asks for the
-        // whole tree, so one more reason string would add nothing.
-        PresentationChangedNotification?.Invoke("hierarchyChanged");
+        // <b>The push names the branch, not just "something changed".</b>
+        //
+        // The client used to redraw the ROOT and every expanded node for any
+        // push, so a level landing deep in one branch made the whole visible tree
+        // re-fetch - and it could not tell the node the server had just finished
+        // from the rest. Two tokens are reported because they answer different
+        // questions:
+        //
+        //   expandToken       the node whose CHILDREN are now materialised
+        //   parentExpandToken the node whose CHILD LIST changed (a sibling
+        //                     appeared or disappeared under it)
+        //
+        // Both come from the tree's own addressing, so the client compares
+        // opaque tokens instead of re-deriving an instance path.
+        (string? expandToken, string? parentExpandToken) = PresentationTokensOf(item);
+        PresentationChangedNotification?.Invoke(
+            "hierarchyChanged", expandToken, parentExpandToken);
+    }
+
+    /// <summary>
+    /// The <c>expandToken</c> / <c>parentExpandToken</c> a change to
+    /// <paramref name="item"/> should carry, or nulls when the node has no
+    /// addressable ancestor (the workspace root, or a file not yet placed).
+    /// </summary>
+    /// <remarks>
+    /// <b>Derived from the item chain, which is the tree's own identity.</b> A
+    /// node's chain of instance names from its FILE is exactly what an expand
+    /// token encodes, so this walks up to the file node and reuses the same
+    /// encoding <c>rtl/hierarchy</c> uses. Re-deriving it in the handler would be
+    /// a second opinion about which node the level belongs to.
+    /// </remarks>
+    private static (string? ExpandToken, string? ParentExpandToken) PresentationTokensOf(
+        SystemVerilogCore.Data.VerilogItem item)
+    {
+        // Only an INSTANCE carries a chain. A file node's token names the file,
+        // and a level landing under it is that file's first instance level.
+        SystemVerilogCore.Data.VerilogItem? fileItem = null;
+        List<string> path = new();
+        for (SystemVerilogCore.Data.VerilogItem? current = item;
+             current != null;
+             current = current.Parent)
+        {
+            if (current is SystemVerilogCore.Data.VerilogItemFile fileNode)
+            {
+                fileItem = fileNode;
+                break;
+            }
+            // The chain is names from the FILE down, so it is built leaf-first
+            // and reversed below.
+            path.Add(current.Name);
+        }
+
+        if (fileItem == null) return (null, null);
+        path.Reverse();
+
+        string expandToken = path.Count == 0
+            ? ExpandToken.ForFile(fileItem.ID)
+            : ExpandToken.ForInstance(fileItem.ID, path);
+
+        // The node that OWNS this one had its child list changed. A file node's
+        // owner is the folder / project, which has no expand token, so there is
+        // nothing to name - the file's own token already covers the case the
+        // client cares about (the level under the file).
+        string? parentToken = path.Count <= 1
+            ? null
+            : ExpandToken.ForInstance(fileItem.ID, path.GetRange(0, path.Count - 1));
+
+        return (expandToken, parentToken);
     }
 
     public Task<ISystemVerilogProject> GetProjectAsync(string projectId, CancellationToken cancellationToken = default)
@@ -985,7 +1050,8 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         HashSet<string>? ancestors = null,
         int depth = 0,
         System.Collections.Concurrent.ConcurrentDictionary<string, byte>? descendedContent = null,
-        System.Collections.Concurrent.ConcurrentDictionary<InMemoryFile, byte>? visitedFiles = null)
+        System.Collections.Concurrent.ConcurrentDictionary<InMemoryFile, byte>? visitedFiles = null,
+        WalkTiming? timing = null)
     {
         token.ThrowIfCancellationRequested();
 
@@ -1018,7 +1084,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         try
         {
             return WalkBelowCore(file, node, token, yieldToForeground, ancestors, depth,
-                descendedContent, visitedFiles);
+                descendedContent, visitedFiles, timing);
         }
         finally
         {
@@ -1155,6 +1221,72 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     private bool _lastWalkTruncated;
 
     /// <summary>
+    /// Where a whole-design / scoped walk spent its time, in milliseconds.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why the parse time alone is not enough.</b> "The walk is slow" was
+    /// diagnosed from the parse log, which reports per-parse durations - but a
+    /// walk also waits on locks, rebuilds tree levels and pushes notifications,
+    /// and on a large design those can outweigh the parsing. Without a breakdown
+    /// the only available conclusion was "parsing is slow", which is not
+    /// actionable when the parse log shows a hundred fast parses.
+    /// </para>
+    /// <para>
+    /// <b>Measured around the phases, not inside the parser.</b> The parser has
+    /// its own timing; what this adds is what the WALK does around it, so the two
+    /// can be subtracted from each other.
+    /// </para>
+    /// </remarks>
+    internal sealed class WalkTiming
+    {
+        /// <summary>Time spent waiting for the hierarchy lock before a level.</summary>
+        public long LockWaitMs;
+
+        /// <summary>Time spent in the tree builder (listing / parsing a level).</summary>
+        public long BuildMs;
+
+        /// <summary>Time spent announcing a level to the client.</summary>
+        public long NotifyMs;
+
+        /// <summary>Time spent in the upward unresolved pass.</summary>
+        public long UnresolvedPassMs;
+
+        /// <summary>Wall time for the whole walk.</summary>
+        public long TotalMs;
+
+        /// <summary>How many levels were built.</summary>
+        public int Levels;
+
+        /// <summary>One line for the parse log.</summary>
+        public string Describe()
+        {
+            return "walk: " + TotalMs + " ms total ("
+                + BuildMs + " build, "
+                + LockWaitMs + " lock wait, "
+                + NotifyMs + " notify, "
+                + UnresolvedPassMs + " unresolved pass), "
+                + Levels + " level(s)";
+        }
+
+        internal void Add(System.Diagnostics.Stopwatch build,
+            System.Diagnostics.Stopwatch notify,
+            System.Diagnostics.Stopwatch lockWait)
+        {
+            System.Threading.Interlocked.Add(ref BuildMs, build.ElapsedMilliseconds);
+            System.Threading.Interlocked.Add(ref NotifyMs, notify.ElapsedMilliseconds);
+            System.Threading.Interlocked.Add(ref LockWaitMs, lockWait.ElapsedMilliseconds);
+            System.Threading.Interlocked.Increment(ref Levels);
+        }
+    }
+
+    /// <summary>
+    /// The timing of the most recent walk, for the caller's log line and for
+    /// tests.
+    /// </summary>
+    internal WalkTiming LastWalkTiming { get; private set; } = new();
+
+    /// <summary>
     /// The identity a walk uses to recognise "this node again" on the current
     /// path: the instance's parse key (file path + module + overrides), which is
     /// exactly what makes two instance nodes interchangeable.
@@ -1181,7 +1313,8 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         InMemoryFile file, IVerilogTreeNode node, System.Threading.CancellationToken token,
         bool yieldToForeground, HashSet<string> ancestors, int depth,
         System.Collections.Concurrent.ConcurrentDictionary<string, byte>? descendedContent = null,
-        System.Collections.Concurrent.ConcurrentDictionary<InMemoryFile, byte>? visitedFiles = null)
+        System.Collections.Concurrent.ConcurrentDictionary<InMemoryFile, byte>? visitedFiles = null,
+        WalkTiming? timing = null)
     {
         // Before the expensive part (the instance parse inside the builder).
         // A client request that is waiting for the tree semaphore gets it first,
@@ -1192,16 +1325,26 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         // foreground request, so yielding would park it against itself - and it
         // would wait for a hierarchy request that can only be answered after this
         // one returns.
+        System.Diagnostics.Stopwatch lockWait = System.Diagnostics.Stopwatch.StartNew();
         if (yieldToForeground) WaitForForegroundHierarchy(token);
+        lockWait.Stop();
 
+        // <b>The builder is where the level's parse happens</b>, so its time is
+        // the "build" column. The parse log reports each parse separately; this
+        // is what says how much of the walk was spent doing them at all.
+        System.Diagnostics.Stopwatch build = System.Diagnostics.Stopwatch.StartNew();
         IReadOnlyList<IVerilogTreeNode> children = file.GetTreeNodeChildrenPublic(node);
+        build.Stop();
 
         // The level just landed: let the client draw it while the rest of the
         // subtree is still being parsed.
+        System.Diagnostics.Stopwatch notify = System.Diagnostics.Stopwatch.StartNew();
         if (node is SystemVerilogCore.Data.VerilogItem item)
         {
             item.NotifyPresentationChanged();
         }
+        notify.Stop();
+        timing?.Add(build, notify, lockWait);
 
         // <b>The instantiated module's own file is built to its bodies.</b>
         //
@@ -1221,13 +1364,16 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             && !ReferenceEquals(declaredFile, file))
         {
             declaredFile.EnsureBuiltForResolve();
-            // <b>And its OWN level, not just the instance's.</b> The children
-            // built below hang off the INSTANCE node; the compile-list collector
-            // looks an instantiation up on the FILE node
-            // (<c>file.FindInstanceItem(name)</c>), which is a different list.
-            // The whole-design walk used to fill that in as a side effect of
-            // visiting every file; a scoped walk has to do it for the files it
-            // reaches. One level, and the builder reuses the nodes it made.
+            // <b>And its OWN level, not just the instance's - but only for a
+            // SCOPED walk.</b>
+            //
+            // The children built below hang off the INSTANCE node; the
+            // compile-list collector looks an instantiation up on the FILE node
+            // (<c>file.FindInstanceItem(name)</c>), which is a different list. The
+            // whole-design walk fills that in by VISITING every file, so doing it
+            // here as well would parse the same level twice (measured: two
+            // instances of one module became four parses). Only the scoped walk
+            // needs it, and `visitedFiles` is what marks one.
             if (visitedFiles != null && visitedFiles.TryAdd(declaredFile, 0))
             {
                 declaredFile.GetTreeNodeChildrenPublic(declaredFile.CreateTreeNode());
@@ -1298,7 +1444,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
                     continue;
                 }
                 complete &= WalkBelow(file, child, token, yieldToForeground, ancestors, depth + 1,
-                    descendedContent, visitedFiles);
+                    descendedContent, visitedFiles, timing);
             }
         }
 
@@ -1382,6 +1528,12 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         // that hit the cap must not make a complete one look truncated.
         LastWalkTruncated = false;
 
+        // The breakdown the parse log cannot give (see WalkTiming). Shared by the
+        // parallel file walks, which is why its fields are updated atomically.
+        WalkTiming timing = new();
+        System.Diagnostics.Stopwatch total = System.Diagnostics.Stopwatch.StartNew();
+        LastWalkTiming = timing;
+
         // The clicked file first (see the remarks), then every other file of
         // every project. The instance tree of one file can reach another
         // project's files through `// @project`, so walking all of them is what
@@ -1397,7 +1549,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
 
         if (first != null)
         {
-            parsed += WalkFileToLeaves(first, cancellationToken, descendedContent);
+            parsed += WalkFileToLeaves(first, cancellationToken, descendedContent, timing);
         }
 
         // <b>The other files are walked IN PARALLEL.</b>
@@ -1438,7 +1590,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
                         CancellationToken = cancellationToken,
                     },
                     i => Interlocked.Add(ref parsed,
-                        WalkFileToLeaves(others[i], cancellationToken, descendedContent)));
+                        WalkFileToLeaves(others[i], cancellationToken, descendedContent, timing)));
             }
             catch (OperationCanceledException)
             {
@@ -1447,8 +1599,13 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             }
         }
 
+        System.Diagnostics.Stopwatch unresolved = System.Diagnostics.Stopwatch.StartNew();
         ReparseUnresolved(projects, cancellationToken,
             pass => LastUnresolvedPassCount = pass);
+        unresolved.Stop();
+        timing.UnresolvedPassMs = unresolved.ElapsedMilliseconds;
+        timing.TotalMs = total.ElapsedMilliseconds;
+        SystemVerilogCore.Global.AppendLog(timing.Describe(), SystemVerilogCore.LogColor.Debug);
         return parsed;
     }
 
@@ -1509,6 +1666,11 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         LastWalkFileCount = 0;
         LastUnresolvedPassCount = 0;
         LastWalkTruncated = false;
+
+        // The breakdown the parse log cannot give (see WalkTiming).
+        WalkTiming timing = new();
+        System.Diagnostics.Stopwatch total = System.Diagnostics.Stopwatch.StartNew();
+        LastWalkTiming = timing;
 
         if (file == null)
         {
@@ -1597,7 +1759,8 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             // yieldToForeground: false - this call IS the request the user is
             // waiting for.
             WalkBelow(file, child, cancellationToken, yieldToForeground: false,
-                descendedContent: descendedContent, visitedFiles: visitedFiles);
+                descendedContent: descendedContent, visitedFiles: visitedFiles,
+                timing: timing);
             parsed++;
         }
 
@@ -1615,7 +1778,16 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         // this entry point - and it is enough, because a name that resolves
         // through some unrelated branch is not this selection's dependency.
         List<InMemoryFile> visited = new(visitedFiles.Keys) { file };
+        System.Diagnostics.Stopwatch unresolved = System.Diagnostics.Stopwatch.StartNew();
         ReparseUnresolved(visited, cancellationToken, pass => LastUnresolvedPassCount = pass);
+        unresolved.Stop();
+        timing.UnresolvedPassMs = unresolved.ElapsedMilliseconds;
+        timing.TotalMs = total.ElapsedMilliseconds;
+
+        // The breakdown goes to the parse log, next to the per-parse lines it
+        // complements: those say how long each parse took, this says what the
+        // walk did around them.
+        SystemVerilogCore.Global.AppendLog(timing.Describe(), SystemVerilogCore.LogColor.Debug);
         return parsed;
     }
 
@@ -2085,7 +2257,8 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
     /// </remarks>
     private int WalkFileToLeaves(
         InMemoryFile file, System.Threading.CancellationToken cancellationToken,
-        System.Collections.Concurrent.ConcurrentDictionary<string, byte>? descendedContent = null)
+        System.Collections.Concurrent.ConcurrentDictionary<string, byte>? descendedContent = null,
+        WalkTiming? timing = null)
     {
         // <b>The file is always walked.</b> There used to be a whole-file skip
         // here (`IsInstanceTreeCurrent` = "this file was walked to its leaves for
@@ -2129,7 +2302,7 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
             // yieldToForeground: false - this call IS the request the user is
             // waiting for, so there is no foreground to yield to.
             WalkBelow(file, child, cancellationToken, yieldToForeground: false,
-                descendedContent: descendedContent);
+                descendedContent: descendedContent, timing: timing);
             parsed++;
         }
 

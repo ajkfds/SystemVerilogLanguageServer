@@ -40,8 +40,9 @@ public sealed partial class LspHandler
         InMemoryProject project = GetOrCreateProjectForUri(uri);
         if (project.FindFile(uri) is not InMemoryFile file) return Array.Empty<TextEdit>();
 
+        SystemVerilogCore.Formatting.FormatOptions options = ReadFormatOptions(parameters);
         List<TextEdit> edits = new();
-        foreach (var e in file.GetFormattingEdits())
+        foreach (var e in file.GetFormattingEdits(options))
         {
             edits.Add(new TextEdit
             {
@@ -80,10 +81,15 @@ public sealed partial class LspHandler
             rangeEnd = doc.GetLineStartIndex(endLine) + endChar;
         }
 
+        // Overlap, not containment: the range asked for these rows to be tidied,
+        // and a statement that merely extends past the selection is still the
+        // statement the user pointed at. FormatRange applies the same rule, so
+        // the whole-document request and the selection request agree.
+        SystemVerilogCore.Formatting.FormatOptions options = ReadFormatOptions(parameters);
         List<TextEdit> edits = new();
-        foreach (var e in file.GetFormattingEdits())
+        foreach (var e in file.GetFormattingEdits(options))
         {
-            if (e.Start < rangeStart || e.End > rangeEnd) continue;
+            if (e.Start >= rangeEnd || e.End <= rangeStart) continue;
             edits.Add(new TextEdit
             {
                 Range = ToLspRange(file, new SystemVerilogRange(e.Start, e.End - e.Start)),
@@ -93,7 +99,59 @@ public sealed partial class LspHandler
         return edits;
     }
 
-    /// <summary>textDocument/onTypeFormatting — returns no edits yet.</summary>
+    /// <summary>
+    /// Reads the request's <c>options</c> into the core's format options.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Missing options keep the previous behaviour.</b> The server used to
+    /// ignore <c>options</c> entirely and always indented with a literal tab, so a
+    /// request that names nothing has to produce tabs or every existing caller
+    /// (and the tests) changes behaviour silently.
+    /// </para>
+    /// <para>
+    /// The client's <c>insertSpaces</c> / <c>tabSize</c> are the only two values
+    /// that decide the indent; everything else about layout is the parser's
+    /// opinion, not the editor's.
+    /// </para>
+    /// </remarks>
+    private static SystemVerilogCore.Formatting.FormatOptions ReadFormatOptions(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("options", out var options)
+            || options.ValueKind != JsonValueKind.Object)
+        {
+            return new SystemVerilogCore.Formatting.FormatOptions();
+        }
+
+        int tabSize = 4;
+        bool insertSpaces = false;
+        if (options.TryGetProperty("tabSize", out var tabSizeProp)
+            && tabSizeProp.ValueKind == JsonValueKind.Number
+            && tabSizeProp.TryGetInt32(out int parsedTabSize))
+        {
+            tabSize = parsedTabSize;
+        }
+        if (options.TryGetProperty("insertSpaces", out var insertSpacesProp)
+            && (insertSpacesProp.ValueKind == JsonValueKind.True
+                || insertSpacesProp.ValueKind == JsonValueKind.False))
+        {
+            insertSpaces = insertSpacesProp.ValueKind == JsonValueKind.True;
+        }
+
+        return SystemVerilogCore.Formatting.FormatOptions.FromLsp(tabSize, insertSpaces);
+    }
+
+    /// <summary>
+    /// textDocument/onTypeFormatting — returns no edits.
+    /// </summary>
+    /// <remarks>
+    /// The capability is deliberately not advertised (see
+    /// <c>ServerCapabilities.OnTypeFormattingProvider</c> does not exist), so a
+    /// client never asks. It stays registered so the method answers instead of
+    /// failing if one does: re-indenting a statement needs the parser to be able
+    /// to regenerate statements, which only instantiations can do today, and a
+    /// formatter that silently does nothing for most lines reads as broken.
+    /// </remarks>
     private object? HandleOnTypeFormatting(JsonElement parameters, CancellationToken cancellationToken)
     {
         return Array.Empty<TextEdit>();

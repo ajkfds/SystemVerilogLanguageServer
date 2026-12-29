@@ -5647,9 +5647,19 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
     /// </summary>
     internal IReadOnlyList<SystemVerilogCore.Completion.FormattingProvider.TextEditEntry> GetFormattingEdits()
     {
+        return GetFormattingEdits(new SystemVerilogCore.Formatting.FormatOptions());
+    }
+
+    /// <summary>
+    /// The same edits, laid out with the client's indent unit and the document's
+    /// own line ending.
+    /// </summary>
+    internal IReadOnlyList<SystemVerilogCore.Completion.FormattingProvider.TextEditEntry> GetFormattingEdits(
+        SystemVerilogCore.Formatting.FormatOptions options)
+    {
         EnsureBuilt();
         if (_parsedDocument == null) return Array.Empty<SystemVerilogCore.Completion.FormattingProvider.TextEditEntry>();
-        return SystemVerilogCore.Completion.FormattingProvider.GetFormattingEdits(_parsedDocument);
+        return SystemVerilogCore.Completion.FormattingProvider.GetFormattingEdits(_parsedDocument, options);
     }
 
     /// <summary>

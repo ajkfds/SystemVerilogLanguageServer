@@ -32,8 +32,10 @@ a method is empty.
 
 | Method | Status | Notes |
 |---|---|---|
-| `textDocument/formatting` | ✅ | reformats every module instantiation (the editor's `autoFormat` scope) |
-| `textDocument/rangeFormatting` | ✅ | the same edits, filtered to the requested range |
+| `textDocument/formatting` | ✅ | reformats every instantiation (module / program / interface / UDP), using `options.tabSize` / `insertSpaces` and the document's own line ending |
+| `textDocument/rangeFormatting` | ✅ | the same edits, for the instantiations the requested range **overlaps** (a range inside a statement still formats that statement) |
+| `textDocument/onTypeFormatting` | ❌ | registered but returns nothing, and the capability is **not** advertised. Re-indenting a statement needs the parser to regenerate statements; only instantiations can be regenerated today, so enabling it would do nothing for most lines |
+| `textDocument/willSaveWaitUntil` | ❌ | deliberately absent. `editor.formatOnSave` already calls `textDocument/formatting`; a second path would apply the same rewrite twice |
 | `textDocument/rename` | ✅ | declaration + all references, project-wide (same lookup as `references`) |
 | `textDocument/prepareRename` | ✅ | range + current name, so the client can pre-fill |
 | `textDocument/signatureHelp` | ✅ | the argument hint at the caret, from the partial parse |

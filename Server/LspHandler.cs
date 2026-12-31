@@ -3508,7 +3508,17 @@ public sealed partial class LspHandler
             Method = "textDocument/publishDiagnostics",
             Params = new PublishDiagnosticsParams
             {
-                Uri = uri,
+                // <b>The NORMALIZED uri, not the caller's spelling.</b> The client
+                // matches this notification against the uri it is showing, and
+                // that uri is the one VS Code reports - a lower-case, percent-
+                // encoded drive letter (`file:///d%3A/dir/x.sv`) on Windows.
+                // Publishing the caller's spelling is fine when the caller
+                // already sent a normalized uri, but a re-parse path that
+                // resolved the path itself publishes `file:///D:/dir/x.sv`, and
+                // the client then drops the notification as "another file" -
+                // which is why the Messages pane followed a hierarchy click but
+                // not an edit.
+                Uri = NormalizeUri(uri),
                 Diagnostics = diagnostics,
             },
         });

@@ -80,7 +80,7 @@ public sealed partial class LspHandler
     /// <summary>
     /// Opens a form. Params:
     /// <c>{ "kind": "autoConnect" | "messages", "textDocument": { "uri": ... },
-    /// "position": { line, character }, "scope": "active" | "workspace" }</c>.
+    /// "position": { line, character } }</c>.
     /// </summary>
     private object? HandleUiOpen(JsonElement parameters, CancellationToken cancellationToken)
     {
@@ -496,11 +496,10 @@ public sealed partial class LspHandler
             ? NormalizeUri(uriProp.GetString() ?? string.Empty)
             : null;
 
-        string scope = StringOrNull(parameters, "scope") ?? "active";
-
-        MessageListController controller = new(
-            requestedScope => CollectMessageEntries(activeUri, requestedScope),
-            scope);
+        // `scope` is accepted and ignored: the pane lists the active file only.
+        // The property stays in the request so an older client that still sends
+        // it is not an error - it simply has no second mode to ask for.
+        MessageListController controller = new(() => CollectMessageEntries(activeUri));
 
         string panelId = "messages:" + Guid.NewGuid().ToString("N");
         _uiSessions[panelId] = new UiSession(panelId, controller);
@@ -514,52 +513,24 @@ public sealed partial class LspHandler
     }
 
     /// <summary>
-    /// Gathers the diagnostics for the requested scope. Ordering and
+    /// Gathers the diagnostics of the file the pane is showing. Ordering and
     /// presentation belong to the controller; this only answers "which
     /// messages".
     /// </summary>
-    private List<MessageListController.MessageListEntry> CollectMessageEntries(string? activeUri, string scope)
+    /// <remarks>
+    /// <b>One file, looked up by URI.</b> It used to be able to walk every
+    /// project's every file, which is a full table scan per keystroke-driven
+    /// refresh for a question about a single document. The URI is the document's
+    /// identity, so the lookup is a dictionary hit.
+    /// </remarks>
+    private List<MessageListController.MessageListEntry> CollectMessageEntries(string? activeUri)
     {
         List<MessageListController.MessageListEntry> entries = new();
+        if (activeUri == null) return entries;
 
-        // <b>The "active" scope answers from ONE file.</b> It used to walk every
-        // project's every file and skip the ones that did not match, which is a
-        // full table scan per keystroke-driven refresh for a question about a
-        // single document. The URI is the document's identity, so the lookup is
-        // a dictionary hit.
-        if (scope == "active")
-        {
-            if (activeUri == null) return entries;
+        InMemoryFile? file = _core.FindFileByUri(activeUri);
+        if (file == null) return entries;
 
-            InMemoryFile? only = _core.FindFileByUri(activeUri);
-            if (only == null) return entries;
-
-            AppendMessageEntries(only, entries);
-            return entries;
-        }
-
-        foreach (InMemoryProject project in _core.Projects)
-        {
-            foreach (InMemoryFile file in project.Files)
-            {
-                AppendMessageEntries(file, entries);
-            }
-        }
-
-        return entries;
-    }
-
-    /// <summary>
-    /// Appends one file's diagnostics as message rows.
-    /// </summary>
-    /// <remarks>
-    /// Shared by both scopes so the two cannot produce differently shaped rows -
-    /// the pane lists "the current file" and "the whole workspace" from the same
-    /// data, and a difference in one would look like a bug in the other.
-    /// </remarks>
-    private static void AppendMessageEntries(
-        InMemoryFile file, List<MessageListController.MessageListEntry> entries)
-    {
         SystemVerilogCore.Documents.EditableTextDocument doc = file.CodeDocument;
         foreach (ISystemVerilogDiagnostic diagnostic in file.Diagnostics)
         {
@@ -569,13 +540,14 @@ public sealed partial class LspHandler
             entries.Add(new MessageListController.MessageListEntry
             {
                 Uri = file.Id,
-                FileName = Path.GetFileName(file.Id),
                 Line = line,
                 Character = character,
                 Severity = SeverityName(diagnostic.Severity),
                 Message = diagnostic.Message,
             });
         }
+
+        return entries;
     }
 
     private static string SeverityName(SystemVerilogSeverity severity) => severity switch

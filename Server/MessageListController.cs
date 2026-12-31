@@ -9,45 +9,38 @@ namespace SystemVerilogLanguageServer.Server;
 /// <summary>
 /// The Messages pane (the editor's MessageView equivalent) as a
 /// server-described UI.
-///
+/// </summary>
+/// <remarks>
 /// <para>
-/// The pane lists the parse messages of the current file (or of the whole
-/// workspace) with a severity glyph, the line number and the message text, and
-/// clicking an entry jumps to it. The data already exists on both sides: the
-/// server parses the files, and the client receives the same messages through
-/// <c>textDocument/publishDiagnostics</c>.
+/// The pane lists the parse messages of <b>the file the editor is showing</b>,
+/// with a severity glyph, the line number and the message text, and clicking an
+/// entry jumps to it.
 /// </para>
-///
+/// <para>
+/// <b>There is deliberately no "whole workspace" scope.</b> A workspace-wide list
+/// has to be collected by walking every project's every file, which is a full
+/// table scan per keystroke-driven refresh - and it answers a question the user
+/// did not ask: while editing one file, the messages of the other 900 files are
+/// noise, and they push the one message that matters off the visible area. The
+/// data for the active file is the data the server already has, so the pane can
+/// follow an edit immediately.
+/// </para>
 /// <para>
 /// <b>Why the server builds the tree.</b> Deciding which severity gets which
-/// glyph, how entries are ordered, what "current file" means and which
-/// severities are counted are domain decisions. The extension used to hold them
-/// in <c>messageView.js</c>, which is exactly the duplication the architecture
-/// note forbids. With this controller the webview only paints nodes, and the
-/// desktop editor can render the same tree.
+/// glyph, how entries are ordered and which severities are counted are domain
+/// decisions. The extension used to hold them in <c>messageView.js</c>, which is
+/// exactly the duplication the architecture note forbids. With this controller
+/// the webview only paints nodes, and the desktop editor can render the same
+/// tree.
 /// </para>
-/// </summary>
+/// </remarks>
 internal sealed class MessageListController : IUiController
 {
-    /// <summary>Node id of the scope switch (its value carries the new scope).</summary>
-    public const string ScopeNodeId = "scope";
-
     /// <summary>Prefix of a row's node id; the rest is the entry index.</summary>
     public const string RowPrefix = "msg:";
 
-    private readonly Func<string, IReadOnlyList<MessageListEntry>> collect;
-    private string scope;
+    private readonly Func<IReadOnlyList<MessageListEntry>> collect;
 
-    /// <summary>
-    /// The form: built from items once per render, with the scope buttons and the
-    /// rows carrying their own handlers.
-    /// </summary>
-    /// <remarks>
-    /// The rows change with the diagnostics and the scope, so the form is rebuilt
-    /// per render (see <see cref="BuildForm"/>). That is the point of the item
-    /// layer: a row's click handler closes over its OWN entry, so nothing has to
-    /// encode an index into an id and parse it back.
-    /// </remarks>
     /// <summary>
     /// The form the client is currently showing.
     /// </summary>
@@ -62,23 +55,16 @@ internal sealed class MessageListController : IUiController
 
     private UiForm BuildForm()
     {
-        IReadOnlyList<MessageListEntry> ordered = Collect(scope);
+        IReadOnlyList<MessageListEntry> ordered = Collect();
 
         UiForm form = new() { Title = "Messages" };
-
-        UiPanel scopeRow = form.Add(new UiPanel { Id = "scopeRow", Horizontal = true, Gap = 8 });
-        scopeRow.Items.Add(new UiLabel { Id = "scopeLabel", Text = "Scope:", Kind = UiTextKind.Muted });
-        scopeRow.Items.Add(ScopeButton("active", "Current file"));
-        scopeRow.Items.Add(ScopeButton("workspace", "Whole workspace"));
 
         if (ordered.Count == 0)
         {
             form.Add(new UiLabel
             {
                 Id = "empty",
-                Text = scope == "active"
-                    ? "no messages for the current file"
-                    : "no messages in the workspace",
+                Text = "no messages for the current file",
                 Kind = UiTextKind.Muted,
             });
             return form;
@@ -86,42 +72,27 @@ internal sealed class MessageListController : IUiController
 
         form.Add(new UiLabel { Id = "counts", Text = BuildCounts(ordered), Kind = UiTextKind.Muted });
 
-        // The file name is only worth the width when the list spans files.
-        bool showFileName = scope != "active";
         UiPanel rows = form.Add(new UiPanel { Id = "rows", Gap = 1 });
         for (int i = 0; i < ordered.Count; i++)
         {
-            rows.Items.Add(BuildRow(ordered[i], i, showFileName));
+            rows.Items.Add(BuildRow(ordered[i], i));
         }
         return form;
     }
 
     /// <summary>
-    /// One scope button. Its handler closes over the scope it switches to, so the
-    /// id no longer has to carry the value.
+    /// The entries the pane lists, in the order it lists them: errors first, then
+    /// by line.
     /// </summary>
-    private UiButtonItem ScopeButton(string target, string label)
+    /// <remarks>
+    /// Every entry belongs to the same file (the pane has one file), so there is
+    /// no file name to sort by - only the position within it.
+    /// </remarks>
+    private List<MessageListEntry> Collect()
     {
-        UiButtonItem button = new()
-        {
-            Id = ScopeNodeId + ":" + target,
-            Label = label,
-            Style = scope == target ? UiStyle.Primary : UiStyle.Secondary,
-        };
-        button.Clicked = _ => scope = target;
-        return button;
-    }
-
-    /// <summary>
-    /// The entries for <paramref name="scope"/>, in the order the pane lists them:
-    /// errors first, then by file, then by line.
-    /// </summary>
-    private List<MessageListEntry> Collect(string scope)
-    {
-        IReadOnlyList<MessageListEntry> entries = collect(scope) ?? Array.Empty<MessageListEntry>();
+        IReadOnlyList<MessageListEntry> entries = collect() ?? Array.Empty<MessageListEntry>();
         return entries
             .OrderBy(e => SeverityOrder(e.Severity))
-            .ThenBy(e => e.FileName, StringComparer.OrdinalIgnoreCase)
             .ThenBy(e => e.Line)
             .ThenBy(e => e.Character)
             .ToList();
@@ -131,7 +102,6 @@ internal sealed class MessageListController : IUiController
     internal sealed class MessageListEntry
     {
         public string Uri { get; init; } = "";
-        public string FileName { get; init; } = "";
         public int Line { get; init; }
         public int Character { get; init; }
         public string Severity { get; init; } = "info";
@@ -139,24 +109,14 @@ internal sealed class MessageListController : IUiController
     }
 
     /// <param name="collect">
-    /// Returns the entries for a scope (<c>"active"</c> or <c>"workspace"</c>).
-    /// The host owns the diagnostics, so it supplies them; ordering and
-    /// presentation are this controller's.
+    /// Returns the entries for the file the pane is showing. The host owns the
+    /// diagnostics, so it supplies them; ordering and presentation are this
+    /// controller's.
     /// </param>
-    /// <param name="initialScope">Starting scope.</param>
-    public MessageListController(
-        Func<string, IReadOnlyList<MessageListEntry>> collect,
-        string initialScope = "active")
+    public MessageListController(Func<IReadOnlyList<MessageListEntry>> collect)
     {
         this.collect = collect ?? throw new ArgumentNullException(nameof(collect));
-        scope = NormalizeScope(initialScope);
     }
-
-    /// <summary>The scope currently shown.</summary>
-    public string Scope => scope;
-
-    private static string NormalizeScope(string? value)
-        => string.Equals(value, "workspace", StringComparison.OrdinalIgnoreCase) ? "workspace" : "active";
 
     /// <inheritdoc/>
     public UiNode Build()
@@ -183,13 +143,11 @@ internal sealed class MessageListController : IUiController
     /// mid-word, so the next entry's glyph landed inside the previous message.
     /// </para>
     /// <para>
-    /// The line number is bracketed so it is distinguishable from the message
-    /// text at a glance; the file name is only added when the pane is showing the
-    /// whole workspace (in the "current file" scope every line has the same
-    /// file, so repeating it only costs width).
+    /// The file name is never shown: every row belongs to the file the pane is
+    /// listing, so repeating the name on each line only costs width.
     /// </para>
     /// </remarks>
-    private UiItem BuildRow(MessageListEntry entry, int index, bool showFileName)
+    private UiItem BuildRow(MessageListEntry entry, int index)
     {
         // A single column: the parts are one line of text, not columns.
         UiPanel row = new()
@@ -206,7 +164,7 @@ internal sealed class MessageListController : IUiController
         row.Items.Add(new UiLabel
         {
             Id = "sev:" + index,
-            Text = BuildLine(entry, showFileName),
+            Text = BuildLine(entry),
             Kind = SeverityTextKind(entry.Severity),
             NoWrap = true,
         });
@@ -239,10 +197,7 @@ internal sealed class MessageListController : IUiController
     /// </remarks>
     private HostAction[]? LastActions;
 
-    /// <summary>
-    /// The row's text: <c>●[12] message</c>, or
-    /// <c>●[top.sv:12] message</c> when the file has to be named.
-    /// </summary>
+    /// <summary>The row's text: <c>●[12] message</c>.</summary>
     /// <remarks>
     /// The diagnostic's <c>code</c> (<c>[verilog/floating-input]</c>) is
     /// deliberately not shown: it is a rule id for tooling, and on a narrow pane
@@ -250,14 +205,10 @@ internal sealed class MessageListController : IUiController
     /// reader. The id still travels in <c>publishDiagnostics</c>, so a client
     /// that wants it has it.
     /// </remarks>
-    internal static string BuildLine(MessageListEntry entry, bool showFileName)
+    internal static string BuildLine(MessageListEntry entry)
     {
         string line = (entry.Line + 1).ToString(CultureInfo.InvariantCulture);
-        string location = showFileName && entry.FileName.Length > 0
-            ? entry.FileName + ":" + line
-            : line;
-
-        return SeverityGlyph(entry.Severity) + "[" + location + "] " + entry.Message;
+        return SeverityGlyph(entry.Severity) + "[" + line + "] " + entry.Message;
     }
 
     private static string BuildCounts(IReadOnlyList<MessageListEntry> entries)
@@ -305,9 +256,7 @@ internal sealed class MessageListController : IUiController
     /// <remarks>
     /// The form owns the routing (which item was clicked, which has the focus), so
     /// this only has to rebuild the items, let the form dispatch, and collect what
-    /// the handlers asked the host to do. The id parsing the old version did here -
-    /// <c>StartsWith("scope:")</c>, <c>int.TryParse</c> on a row index - is gone:
-    /// each handler already closes over the data it needs.
+    /// the handlers asked the host to do.
     /// </remarks>
     public UiActionResult Handle(UiEvent uiEvent)
     {
@@ -324,10 +273,10 @@ internal sealed class MessageListController : IUiController
             rendered.Handle(uiEvent);
 
             // ALWAYS re-render after dispatching, never reuse the tree the form
-            // produced: a handler mutates the controller (the scope switch does), so
-            // the tree the form built while dispatching describes the state from
-            // BEFORE the click. Re-rendering is cheap by design - the wire carries
-            // the whole tree anyway.
+            // produced: a handler mutates the controller, so the tree the form
+            // built while dispatching describes the state from BEFORE the click.
+            // Re-rendering is cheap by design - the wire carries the whole tree
+            // anyway.
             UiNode tree = Build();
 
             if (LastActions is { Length: > 0 } actions)

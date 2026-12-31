@@ -1746,22 +1746,64 @@ public sealed class InMemorySystemVerilogCore : ISystemVerilogCore
         System.Collections.Concurrent.ConcurrentDictionary<InMemoryFile, byte> visitedFiles
             = new();
 
+        // <b>The children of the selected node are descended IN PARALLEL.</b>
+        //
+        // Each branch below the selection is independent: it parses its own
+        // content, and the only state they share is already concurrent
+        // (`descendedContent` / `visitedFiles` are ConcurrentDictionary, and the
+        // content cache is keyed and guarded - see ParseInstanceNode). A design
+        // whose selection has ten branches used to parse them one after another,
+        // so the row took the SUM of the branches' parse times on a machine with
+        // cores to spare.
+        //
+        // `Parallel.For` rather than a task per child: the fan-out can be large
+        // (a wide top level), and an unbounded task list would queue thousands of
+        // work items to run a handful at a time. The degree is capped at the
+        // processor count for the same reason.
+        //
+        // The depth cap and the cycle guard are per PATH, so they are unaffected
+        // by running paths concurrently - each branch carries its own `ancestors`
+        // set (WalkBelow creates one per branch, see its `ancestors ??=`).
+        List<IVerilogTreeNode> branches = new();
         foreach (IVerilogTreeNode child in level)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
             if (child.Kind is not (SystemVerilogCore.Tree.VerilogTreeNodeKind.ModuleInstance
                 or SystemVerilogCore.Tree.VerilogTreeNodeKind.InterfaceInstance))
             {
                 continue;
             }
+            branches.Add(child);
+        }
 
-            // yieldToForeground: false - this call IS the request the user is
-            // waiting for.
-            WalkBelow(file, child, cancellationToken, yieldToForeground: false,
-                descendedContent: descendedContent, visitedFiles: visitedFiles,
-                timing: timing);
-            parsed++;
+        if (branches.Count > 0)
+        {
+            int workerCount = Math.Min(branches.Count, Math.Max(1, Environment.ProcessorCount));
+            try
+            {
+                Parallel.For(
+                    0, branches.Count,
+                    new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = workerCount,
+                        CancellationToken = cancellationToken,
+                    },
+                    i =>
+                    {
+                        // yieldToForeground: false - this call IS the request the
+                        // user is waiting for, so parking it against itself would
+                        // deadlock (see WalkBelowCore).
+                        WalkBelow(file, branches[i], cancellationToken,
+                            yieldToForeground: false,
+                            descendedContent: descendedContent, visitedFiles: visitedFiles,
+                            timing: timing);
+                        System.Threading.Interlocked.Increment(ref parsed);
+                    });
+            }
+            catch (OperationCanceledException)
+            {
+                // Whatever was descended stays descended; the caller reports the
+                // partial result the same way a cancelled sequential pass did.
+            }
         }
 
         // <b>The unresolved pass, over the files this selection REACHED.</b>

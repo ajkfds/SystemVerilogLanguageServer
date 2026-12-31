@@ -69,7 +69,7 @@ keep the standard methods untouched.
 | `rtl/snippet` | request | snippet text with VS Code tab stops |
 | `rtl/toolMenu` | request | the `Shift+Space` tool list plus each row's availability |
 | `rtl/autoConnect` / `rtl/autoConnectApply` | request | the port rows and the applied result |
-| `rtl/ui/open` / `rtl/ui/event` / `rtl/ui/close` | request | server-described forms (the server owns the tree and the interaction model) |
+| `rtl/ui/open` / `rtl/ui/event` / `rtl/ui/close` | request | server-described forms (the server owns the tree and the interaction model). `kind: "messages"` lists **the active file only** - there is no workspace-wide scope, because that list needed a scan of every project's every file per refresh and it buried the message that mattered. A `scope` property is accepted and ignored. |
 
 Two consequences worth stating explicitly:
 

@@ -5654,6 +5654,26 @@ internal sealed class InMemoryFile : SystemVerilogCore.Data.VerilogItemFile,
             sourceFile, _parsedDocument, index);
     }
 
+    /// <summary>
+    /// Completion inside a comment, or null when the caret is not in one.
+    /// </summary>
+    /// <remarks>
+    /// <b>A separate entry point, not a flag.</b> "The caret is in a comment" is
+    /// a fact the ordinary provider cannot express: it would have to stop
+    /// offering signals AND start offering annotation arguments, which are two
+    /// different questions. Null means "not a comment", so the caller falls back
+    /// to <see cref="GetCompletionItems"/> unchanged.
+    /// </remarks>
+    internal IReadOnlyList<SystemVerilogCore.Completion.CompletionProvider.CompletionEntry>? GetCommentCompletionItems(
+        int index)
+    {
+        EnsureBuilt();
+        if (_parsedDocument == null) return null;
+        SystemVerilogCore.Documents.IVerilogTextDocument? document = _parsedDocument.VerilogDocument;
+        if (document == null) return null;
+        return SystemVerilogCore.Completion.CommentCompletion.GetItems(_parsedDocument, document, index);
+    }
+
 
     /// <summary>
     /// Runs the editor's NavigatePanel update code on this file so its item tree

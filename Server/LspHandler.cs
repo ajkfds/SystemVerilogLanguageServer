@@ -2734,6 +2734,29 @@ public sealed partial class LspHandler
         // end of the text, which is a valid completion position).
         if (index > found.CodeDocument.Length) index = found.CodeDocument.Length;
 
+        // <b>A comment is not code.</b> Offering the project's signals in the
+        // middle of a sentence would fire on every keystroke (the client requests
+        // completion in comments now, see editor.quickSuggestions), so inside a
+        // comment only an annotation command produces candidates - `@sync` offers
+        // the names it accepts, everything else offers nothing.
+        IReadOnlyList<SystemVerilogCore.Completion.CompletionProvider.CompletionEntry>? commentEntries =
+            found is InMemoryFile memFile ? memFile.GetCommentCompletionItems(index) : null;
+        if (commentEntries != null)
+        {
+            return new CompletionList
+            {
+                IsIncomplete = false,
+                Items = commentEntries.Select(e => new CompletionItem
+                {
+                    Label = e.Text,
+                    Kind = e.Kind,
+                    Detail = e.Detail,
+                    InsertText = e.InsertText,
+                    InsertTextFormat = e.InsertText == null ? null : e.InsertTextFormat,
+                }).ToList(),
+            };
+        }
+
         IReadOnlyList<SystemVerilogCore.Completion.CompletionProvider.CompletionEntry>? entries =
             project.GetCompletionItems(found, index);
         if (entries == null) return null;
